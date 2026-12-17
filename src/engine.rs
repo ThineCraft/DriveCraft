@@ -281,6 +281,9 @@ struct Upload {
     kind: UploadKind,
 }
 
+/// What a run stops with, and lists in Problems, when ShareCraft no longer knows the library.
+pub const LIBRARY_GONE: &str = "This library is no longer available to you in ShareCraft. Your files here are kept.";
+
 pub struct Engine<'a, R: Remote> {
     cat: &'a Catalog,
     remote: &'a R,
@@ -790,6 +793,13 @@ impl<'a, R: Remote> Engine<'a, R> {
                     self.warn("the server's change bookmark expired; rescanning the whole library");
                     self.cat.begin_resync(self.id())?;
                     continue;
+                }
+                // The library itself is "not found": it was removed, or access to all of it
+                // was lost. That can be brief or a mistake, so nothing here is deleted; the
+                // person disconnects when ready. (An item that is not found is a different
+                // thing, met elsewhere.)
+                Err(RemoteError::NotFound(_)) if self.conn.service == Service::ShareCraft => {
+                    bail!("{LIBRARY_GONE}");
                 }
                 // A seed's bookmark was made on another computer, possibly by another
                 // person. If the server will not accept it here, scan in full instead.

@@ -80,6 +80,8 @@ struct St {
     codes: HashMap<String, String>,
     code_seq: u64,
     devices: Vec<String>,
+    /// What the library list answers, when a test wants its own (one page).
+    libraries: Option<Vec<Value>>,
 }
 
 pub struct FakeShareCraft {
@@ -340,6 +342,9 @@ fn handle(st: &mut St, req: &Request) -> ResponseTemplate {
         }
         ("GET", ["api", "sync", "v1", "me"]) => {
             jr(200, json!({"id": "u1", "name": "Tester", "email": "t@example.com", "groups": [{"id": "g1", "name": "Team"}]}))
+        }
+        ("GET", ["api", "sync", "v1", "libraries"]) if st.libraries.is_some() => {
+            jr(200, json!({"libraries": st.libraries.clone().unwrap(), "next": null}))
         }
         ("GET", ["api", "sync", "v1", "libraries"]) => {
             // Two pages of one library each, so that paging is exercised.
@@ -688,12 +693,18 @@ impl FakeShareCraft {
             codes: HashMap::new(),
             code_seq: 0,
             devices: vec![],
+            libraries: None,
         }));
         wiremock::Mock::given(wiremock::matchers::any())
             .respond_with(Handler(st.clone()))
             .mount(&server)
             .await;
         Self { server, st }
+    }
+
+    /// Make the library list answer these (`lib(...)` builds one), all on one page.
+    pub fn set_libraries(&self, libs: Vec<Value>) {
+        self.with(|st| st.libraries = Some(libs));
     }
 
     pub fn url(&self) -> url::Url {

@@ -1,9 +1,12 @@
 //! Where DriveCraft keeps its settings, saved sign-in and catalog on this machine,
 //! and the operations the command line and the desktop app both perform on them.
 
+use crate::any_remote::AnyRemote;
 use crate::auth::{AppConfig, Authenticator};
 use crate::catalog::{Catalog, Connection, Mode};
 use crate::graph::{DriveInfo, GraphClient};
+use crate::sharecraft::{LibraryInfo, ShareCraftRemote};
+use crate::site::Service;
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
 
@@ -203,13 +206,216 @@ pub async fn connect_library(home: &Home, req: ConnectRequest<'_>) -> Result<Con
     })
 }
 
+/// What is said when a Microsoft-only feature is asked of a ShareCraft library.
+pub const NOT_FOR_SHARECRAFT: &str = "Not available for ShareCraft libraries yet.";
+
+/// Stops a feature that only works with Microsoft 365 libraries (seeds, permissions,
+/// check-out, the recycle bin, details) from being used on a ShareCraft one.
+pub fn microsoft_only(conn: &Connection) -> Result<()> {
+    if conn.service == Service::ShareCraft {
+        bail!("{NOT_FOR_SHARECRAFT}");
+    }
+    Ok(())
+}
+
+/// The server a ShareCraft connection belongs to, as the connection keeps it. Never a key.
+fn server_of(conn: &Connection) -> &str {
+    conn.web_url.trim_end_matches('/')
+}
+
+impl Home {
+    /// The saved sign-in for a ShareCraft server.
+    fn sharecraft_signin(&self, server: &str) -> Result<crate::sharecraft_auth::ShareCraftSignIn> {
+        let server = server.trim_end_matches('/');
+        crate::sharecraft_auth::load(&self.sharecraft_store())?
+            .into_iter()
+            .find(|s| s.server.as_str().trim_end_matches('/') == server)
+            .ok_or_else(|| anyhow!("Not signed in to {server}. Run: drivecraft login {server}"))
+    }
+
+    /// A ShareCraft connection's server, with this computer's key for it.
+    pub fn sharecraft_remote(&self, conn: &Connection) -> Result<ShareCraftRemote> {
+        let signed = self.sharecraft_signin(server_of(conn))?;
+        Ok(ShareCraftRemote::new(signed.server, signed.key))
+    }
+
+    /// The server a connection talks to. Microsoft connections share `graph`.
+    pub fn remote_for(&self, conn: &Connection) -> Result<AnyRemote<Authenticator>> {
+        match conn.service {
+            Service::SharePoint => Ok(AnyRemote::Graph(self.graph()?)),
+            Service::ShareCraft => Ok(AnyRemote::ShareCraft(self.sharecraft_remote(conn)?)),
+        }
+    }
+}
+
+/// What the user asked for when connecting a ShareCraft library.
+pub struct ShareCraftConnect<'a> {
+    pub server: &'a url::Url,
+    /// `<site>/<library>` as the server lists them, or the library's id.
+    pub library: &'a str,
+    /// The local folder. When absent, one named for the library is made inside `parent`.
+    pub folder: Option<&'a Path>,
+    pub parent: &'a Path,
+    pub mode: Mode,
+    pub name: Option<&'a str>,
+    pub merge: bool,
+    /// The person already agreed to an on-demand library's size (`--yes`).
+    pub yes: bool,
+}
+
+pub struct ShareCraftConnected {
+    pub connection: Connection,
+    pub library: LibraryInfo,
+    pub folder_had_files: bool,
+}
+
+fn folder_name(s: &str) -> String {
+    let n: String = s
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c })
+        .collect();
+    let n = n.trim().trim_end_matches('.').to_string();
+    if n.is_empty() { "library".into() } else { n }
+}
+
+fn overlapping<'c>(all: &'c [Connection], folder: &Path) -> Option<&'c Connection> {
+    all.iter().find(|o| folder.starts_with(&o.local_path) || o.local_path.starts_with(folder))
+}
+
+fn pick_library<'l>(libs: &'l [LibraryInfo], asked: &str, server: &str) -> Result<&'l LibraryInfo> {
+    let asked = asked.trim();
+    if let Some(l) = libs.iter().find(|l| l.id.eq_ignore_ascii_case(asked)) {
+        return Ok(l);
+    }
+    let named: Vec<&LibraryInfo> = libs
+        .iter()
+        .filter(|l| format!("{}/{}", l.site, l.name).eq_ignore_ascii_case(asked))
+        .collect();
+    match named.as_slice() {
+        [one] => Ok(one),
+        [] => {
+            let mut said = format!("{server} has no library '{asked}' that you can open.");
+            if libs.is_empty() {
+                said.push_str(" You can open no libraries there.");
+            } else {
+                said.push_str(" Libraries you can open:");
+                for l in libs {
+                    said.push_str(&format!("\n  {}/{}", l.site, l.name));
+                }
+            }
+            bail!("{said}")
+        }
+        many => {
+            let mut said = format!("More than one library is called '{asked}'. Choose one by its id, as in --library <id>:");
+            for l in many {
+                said.push_str(&format!("\n  {}  ({} files, {})", l.id, l.files, crate::sysinfo::human_bytes(l.size)));
+            }
+            bail!("{said}")
+        }
+    }
+}
+
+/// Find the library on a ShareCraft server, check the request, and record the connection.
+/// `ask` puts a question to the person at a terminal, if there is one; it is used only for
+/// an on-demand library, before the first sync of which the person must agree (D258).
+pub async fn connect_sharecraft(
+    home: &Home,
+    req: ShareCraftConnect<'_>,
+    ask: Option<&dyn Fn(&LibraryInfo) -> bool>,
+) -> Result<ShareCraftConnected> {
+    let server = req.server.as_str().trim_end_matches('/').to_string();
+    if req.mode == Mode::Ingest {
+        bail!("Ingest mode is not available for ShareCraft libraries yet.");
+    }
+    let remote = ShareCraftRemote::new(req.server.clone(), home.sharecraft_signin(&server)?.key);
+    let libs = remote.libraries().await.map_err(|e| anyhow!("could not list the libraries on {server}: {e}"))?;
+    let lib = pick_library(&libs, req.library, &server)?.clone();
+
+    let cat = home.catalog()?;
+    let existing = cat.connections()?;
+    if let Some(c) = existing.iter().find(|c| c.service == Service::ShareCraft && c.drive_id == lib.id && server_of(c) == server) {
+        bail!("{}/{} is already connected as '{}'", lib.site, lib.name, c.name);
+    }
+
+    // Where it goes, and what it is called.
+    let (folder, default_name) = match req.folder {
+        Some(f) => {
+            let f = absolute(f)?;
+            let n = f.file_name().map(|s| s.to_string_lossy().to_string());
+            (f, n)
+        }
+        None => {
+            let parent = absolute(req.parent)?;
+            let plain = folder_name(&lib.name);
+            let with_site = folder_name(&format!("{} ({})", lib.name, lib.site));
+            let free = |n: &str| cat.connection(n).ok().flatten().is_none() && overlapping(&existing, &parent.join(n)).is_none();
+            let n = if free(&plain) {
+                plain
+            } else if free(&with_site) {
+                with_site
+            } else {
+                bail!("This computer already has connections named '{plain}' and '{with_site}'. Choose a folder with --folder.");
+            };
+            (parent.join(&n), Some(n))
+        }
+    };
+    let name = match req.name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => n.to_string(),
+        None => default_name.ok_or_else(|| anyhow!("give the connection a name"))?,
+    };
+    if cat.connection(&name)?.is_some() {
+        bail!("a connection named '{name}' already exists; choose another name");
+    }
+    if let Some(other) = overlapping(&existing, &folder) {
+        bail!("{} overlaps the folder of the connection '{}'", folder.display(), other.name);
+    }
+    let has_files = folder_has_files(&folder);
+    if req.mode == Mode::Sync && has_files && !req.merge && !lib.read_only {
+        bail!(
+            "{} already has files in it. In Sync mode, files that are not in the library would be uploaded.\n\
+             Use an empty folder, or allow merging if that is what you want.",
+            folder.display()
+        );
+    }
+
+    if lib.on_demand && !req.yes {
+        let size = crate::sysinfo::human_bytes(lib.size);
+        match ask {
+            None => bail!(
+                "{}/{} is an on-demand library ({size}, {} files): DriveCraft would copy all of it to this computer. \
+                 Run again with --yes to connect it.",
+                lib.site,
+                lib.name,
+                lib.files
+            ),
+            Some(ask) if !ask(&lib) => bail!("Not connected."),
+            Some(_) => {}
+        }
+    }
+
+    let connection = cat.add_connection(
+        &name,
+        &lib.id,
+        &server,
+        &folder,
+        req.mode,
+        Service::ShareCraft,
+        crate::remote::HashKind::Sha256,
+    )?;
+    cat.set_read_only(connection.id, lib.read_only)?;
+    let connection = cat.connection_by_id(connection.id)?;
+    Ok(ShareCraftConnected { connection, library: lib, folder_had_files: has_files })
+}
+
 /// Find which connection a local file belongs to, its identifier on the server, and
-/// its path inside the library.
+/// its path inside the library. A file in a ShareCraft library is refused: what the
+/// callers do with the answer is only possible on Microsoft 365.
 pub fn locate_file(home: &Home, file: &Path) -> Result<(Connection, String, String)> {
     let file = absolute(file)?;
     let cat = home.catalog()?;
     for c in cat.connections()? {
         if let Ok(rel) = file.strip_prefix(&c.local_path) {
+            microsoft_only(&c)?;
             let rel: Vec<String> = rel
                 .components()
                 .map(|p| p.as_os_str().to_string_lossy().to_string())

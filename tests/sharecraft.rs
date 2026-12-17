@@ -421,6 +421,33 @@ async fn key_removed_mid_run_stops_cleanly() {
 }
 
 #[tokio::test]
+async fn library_gone_keeps_local_files() {
+    let fake = FakeShareCraft::start().await;
+    fake.put("a.txt", b"alpha");
+    fake.put("docs/c.txt", b"charlie");
+    let rig = Rig::sharecraft(&fake);
+    assert_eq!(rig.run().await.unwrap().downloaded, 2);
+    rig.write("mine.txt", "only here");
+
+    // The whole library answers "not found" (removed, or access to all of it lost).
+    fake.fault("/changes", 0, 1, 404, json!({"error": "not_found"}));
+    let err = rig.run().await.expect_err("the run stops");
+    let said = "This library is no longer available to you in ShareCraft. Your files here are kept.";
+    assert_eq!(format!("{err:#}"), said);
+    for (p, c) in [("a.txt", "alpha"), ("docs/c.txt", "charlie"), ("mine.txt", "only here")] {
+        assert_eq!(rig.read(p).as_deref(), Some(c), "{p} must stay");
+    }
+    let id = rig.cat.connection("lib").unwrap().unwrap().id;
+    let listed = rig.cat.problems(id).unwrap();
+    assert!(listed.iter().any(|p| p.message == said), "{:?}", listed.iter().map(|p| &p.message).collect::<Vec<_>>());
+
+    // The next run that gets through clears it.
+    rig.run().await.unwrap();
+    assert!(rig.cat.problems(id).unwrap().iter().all(|p| p.message != said));
+    assert_eq!(rig.read("a.txt").as_deref(), Some("alpha"));
+}
+
+#[tokio::test]
 async fn unknown_parent_fetched_by_id() {
     let fake = FakeShareCraft::start().await;
     fake.put("y.txt", b"y");
