@@ -61,6 +61,9 @@ enum Cmd {
     },
     /// Sign in with a work or school account.
     Login {
+        /// A ShareCraft server to sign in to, such as sharecraft.example.com. Leave it out
+        /// to sign in to Microsoft 365.
+        address: Option<String>,
         /// Ask only for permission to read. DriveCraft then cannot change the server.
         #[arg(long)]
         read_only: bool,
@@ -68,8 +71,11 @@ enum Cmd {
         #[arg(long)]
         device_code: bool,
     },
-    /// Forget the saved sign-in.
-    Logout,
+    /// Forget the saved sign-in, or only the one for a ShareCraft server.
+    Logout {
+        /// A ShareCraft server to sign out of. Leave it out to forget every sign-in.
+        address: Option<String>,
+    },
     /// Show who is signed in.
     Whoami,
     /// Connect a document library to a local folder.
@@ -384,6 +390,20 @@ async fn main() {
     }
 }
 
+/// The address typed for a ShareCraft server, as a web address. `https` unless the
+/// person typed `http://` (for a server on their own network).
+fn sharecraft_server(typed: &str) -> Result<url::Url> {
+    let t = typed.trim();
+    if drivecraft::site::read(t)?.service != drivecraft::site::Service::ShareCraft {
+        bail!("{t} is a Microsoft 365 address. Run: drivecraft login");
+    }
+    let full = if t.contains("://") { t.to_string() } else { format!("https://{t}") };
+    let mut u = url::Url::parse(&full)?;
+    u.set_query(None);
+    u.set_fragment(None);
+    Ok(u)
+}
+
 async fn run(cli: Cli) -> Result<bool> {
     let home = Home::locate()?;
     match cli.cmd {
@@ -392,7 +412,7 @@ async fn run(cli: Cli) -> Result<bool> {
                 Some(typed) => {
                     let at = drivecraft::site::read(&typed)?;
                     if at.service == drivecraft::site::Service::ShareCraft {
-                        anyhow::bail!("{}: signing in to ShareCraft is not available yet", at.host);
+                        anyhow::bail!("{}: ShareCraft needs no setup. Run: drivecraft login {}", at.host, at.host);
                     }
                     let tenant = drivecraft::site::sharepoint_tenant(&at.host).await?;
                     println!("{} belongs to tenant {tenant}", at.host);
@@ -404,7 +424,17 @@ async fn run(cli: Cli) -> Result<bool> {
             }
             println!("Saved. Next: drivecraft login --read-only");
         }
-        Cmd::Login { read_only, device_code } => {
+        Cmd::Login { address: Some(typed), .. } => {
+            let server = sharecraft_server(&typed)?;
+            let signed = drivecraft::sharecraft_auth::sign_in(&server, &sysinfo::computer_name(), |page| {
+                println!("Opening your browser to allow this computer. If it does not open, go to:\n{page}");
+                let _ = open::that(page);
+            })
+            .await?;
+            drivecraft::sharecraft_auth::save(&home.sharecraft_store(), &signed)?;
+            println!("Signed in to {} as {}.", signed.server, signed.person.name);
+        }
+        Cmd::Login { read_only, device_code, address: None } => {
             let auth = home.authenticator()?;
             let scopes = if read_only {
                 auth::scopes_read_only()
@@ -425,20 +455,40 @@ async fn run(cli: Cli) -> Result<bool> {
                 if tokens.can_write() { "read and write" } else { "read only" }
             );
         }
-        Cmd::Logout => {
-            home.authenticator()?.logout()?;
+        Cmd::Logout { address: Some(typed) } => {
+            let server = sharecraft_server(&typed)?;
+            drivecraft::sharecraft_auth::forget(&home.sharecraft_store(), &server)?;
+            println!("Signed out of {server} on this machine. Remove this computer from your ShareCraft Computers page to end its access there too.");
+        }
+        Cmd::Logout { address: None } => {
+            if let Ok(auth) = home.authenticator() {
+                auth.logout()?;
+            }
+            for s in drivecraft::sharecraft_auth::load(&home.sharecraft_store()).unwrap_or_default() {
+                drivecraft::sharecraft_auth::forget(&home.sharecraft_store(), &s.server)?;
+            }
             println!("Signed out on this machine.");
         }
         Cmd::Whoami => {
-            let auth = home.authenticator()?;
-            let Some(t) = auth.current().await else {
+            let mut any = false;
+            if let Some(auth) = home.authenticator().ok() {
+                if let Some(t) = auth.current().await {
+                    any = true;
+                    let can_write = t.can_write();
+                    let graph = GraphClient::new(auth);
+                    let (name, upn) = graph.me().await?;
+                    println!("{name} <{upn}>  access: {}", if can_write { "read and write" } else { "read only" });
+                }
+            }
+            // The device key itself is never shown.
+            for s in drivecraft::sharecraft_auth::load(&home.sharecraft_store())? {
+                any = true;
+                println!("{}  ShareCraft {}", s.person.name, s.server.as_str().trim_end_matches('/'));
+            }
+            if !any {
                 println!("Not signed in. Run: drivecraft login");
                 return Ok(false);
-            };
-            let can_write = t.can_write();
-            let graph = GraphClient::new(auth);
-            let (name, upn) = graph.me().await?;
-            println!("{name} <{upn}>  access: {}", if can_write { "read and write" } else { "read only" });
+            }
         }
         Cmd::Connect { address, folder, mode, name, merge } => {
             let mode: Mode = mode.into();

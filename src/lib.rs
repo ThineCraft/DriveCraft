@@ -15,6 +15,7 @@ pub mod remote;
 pub mod auth;
 pub mod graph;
 pub mod sharecraft;
+pub mod sharecraft_auth;
 pub mod any_remote;
 pub mod hashing;
 pub mod synclink;

@@ -100,6 +100,11 @@ impl Home {
         Authenticator::new(self.app()?, self.dir.join("signin.bin"))
     }
 
+    /// Where the ShareCraft device keys are kept, beside `signin.bin`.
+    pub fn sharecraft_store(&self) -> PathBuf {
+        self.dir.join("sharecraft-signins.bin")
+    }
+
     pub fn graph(&self) -> Result<GraphClient<Authenticator>> {
         Ok(GraphClient::new(self.authenticator()?))
     }

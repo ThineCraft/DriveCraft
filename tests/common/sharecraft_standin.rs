@@ -75,6 +75,11 @@ struct St {
     ranges: Vec<String>,
     cut: Option<(usize, u16)>,
     tamper: bool,
+    sync_off: bool,
+    deny_next: bool,
+    codes: HashMap<String, String>,
+    code_seq: u64,
+    devices: Vec<String>,
 }
 
 pub struct FakeShareCraft {
@@ -262,7 +267,7 @@ fn handle(st: &mut St, req: &Request) -> ResponseTemplate {
         && !path.ends_with("/permissions")
         && !path.contains("/runs/");
 
-    if path != "/api/sync/v1/server" {
+    if !matches!(path.as_str(), "/api/sync/v1/server" | "/api/sync/v1/keys" | "/connect-device") {
         let ok = !st.revoked && header(req, "authorization").as_deref() == Some(&format!("Bearer {KEY}"));
         if !ok {
             return err(401, "not_signed_in");
@@ -293,7 +298,45 @@ fn handle(st: &mut St, req: &Request) -> ResponseTemplate {
 
     match (m, segs.as_slice()) {
         ("GET", ["api", "sync", "v1", "server"]) => {
-            jr(200, json!({"name": "ShareCraft", "versions": ["v1"], "sync": true, "connect": "/connect-device"}))
+            jr(200, json!({"name": "ShareCraft", "versions": ["v1"], "sync": !st.sync_off, "connect": "/connect-device"}))
+        }
+        // The Allow page, with the person already signed in and always pressing Allow
+        // (or Cancel, once, after `deny_next`). Like the real page it refuses a request
+        // that is not from DriveCraft, and sends the browser to the loopback address.
+        ("GET", ["connect-device"]) => {
+            let redirect = query(req, "redirect").unwrap_or_default();
+            let challenge = query(req, "challenge").unwrap_or_default();
+            let device = query(req, "device").unwrap_or_default();
+            let state = query(req, "state").unwrap_or_default();
+            if !redirect.starts_with("http://127.0.0.1") || challenge.is_empty() || device.is_empty() {
+                return ResponseTemplate::new(400).set_body_string("This is not a request from DriveCraft");
+            }
+            st.devices.push(device);
+            let mut to = url::Url::parse(&redirect).unwrap();
+            if st.deny_next {
+                st.deny_next = false;
+                to.query_pairs_mut().append_pair("error", "cancelled").append_pair("state", &state);
+            } else {
+                st.code_seq += 1;
+                let code = format!("code-{}", st.code_seq);
+                st.codes.insert(code.clone(), challenge);
+                to.query_pairs_mut().append_pair("code", &code);
+                if !state.is_empty() {
+                    to.query_pairs_mut().append_pair("state", &state);
+                }
+            }
+            ResponseTemplate::new(302).insert_header("Location", to.as_str())
+        }
+        ("POST", ["api", "sync", "v1", "keys"]) => {
+            let code = body["code"].as_str().unwrap_or_default();
+            let verifier = body["verifier"].as_str().unwrap_or_default();
+            // A code works once, and a wrong verifier uses it up, as on the real server.
+            let Some(challenge) = st.codes.remove(code) else { return err(400, "invalid_code") };
+            let made = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, Sha256::digest(verifier.as_bytes()));
+            if made != challenge {
+                return err(400, "invalid_code");
+            }
+            jr(200, json!({"key": KEY, "id": "key-1"}))
         }
         ("GET", ["api", "sync", "v1", "me"]) => {
             jr(200, json!({"id": "u1", "name": "Tester", "email": "t@example.com", "groups": [{"id": "g1", "name": "Team"}]}))
@@ -640,6 +683,11 @@ impl FakeShareCraft {
             ranges: vec![],
             cut: None,
             tamper: false,
+            sync_off: false,
+            deny_next: false,
+            codes: HashMap::new(),
+            code_seq: 0,
+            devices: vec![],
         }));
         wiremock::Mock::given(wiremock::matchers::any())
             .respond_with(Handler(st.clone()))
@@ -762,6 +810,21 @@ impl FakeShareCraft {
     /// Every page token of a listing in progress is no longer good.
     pub fn expire_listings(&self) {
         self.with(|st| st.epoch += 1)
+    }
+
+    /// Desktop sync is switched off on the server.
+    pub fn set_sync(&self, on: bool) {
+        self.with(|st| st.sync_off = !on)
+    }
+
+    /// The next visit to the Allow page is a press of Cancel.
+    pub fn deny_next(&self) {
+        self.with(|st| st.deny_next = true)
+    }
+
+    /// The device names the Allow page was asked about.
+    pub fn devices(&self) -> Vec<String> {
+        self.with(|st| st.devices.clone())
     }
 
     pub fn revoke_key(&self) {
