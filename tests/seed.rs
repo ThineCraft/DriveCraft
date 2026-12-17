@@ -173,6 +173,10 @@ fn a_seed_for_another_library_or_with_unsafe_names_is_refused() {
             is_root: true,
             deleted: false,
             own_permissions: false,
+            relist: false,
+            live: false,
+            unavailable: None,
+            no_access: false,
         },
         drivecraft::remote::RemoteItem {
             id: "f".into(),
@@ -187,6 +191,10 @@ fn a_seed_for_another_library_or_with_unsafe_names_is_refused() {
             is_root: false,
             deleted: false,
             own_permissions: false,
+            relist: false,
+            live: false,
+            unavailable: None,
+            no_access: false,
         },
     ];
     cat.apply_delta_page(&a, &items, None, Some("L:1")).unwrap();

@@ -104,6 +104,10 @@ impl State {
             is_root: false,
             deleted: false,
             own_permissions: false,
+            relist: false,
+            live: false,
+            unavailable: None,
+            no_access: false,
         };
         self.items.insert(id.clone(), Entry { item, content });
         self.record(&id);
@@ -239,6 +243,10 @@ impl FakeRemote {
                     is_root: true,
                     deleted: false,
                     own_permissions: false,
+                    relist: false,
+                    live: false,
+                    unavailable: None,
+                    no_access: false,
                 },
                 content: vec![],
             },

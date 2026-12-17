@@ -217,6 +217,10 @@ fn remote_from_row(r: &Row) -> rusqlite::Result<RemoteItem> {
         is_root: r.get::<_, i64>(9)? != 0,
         deleted: r.get::<_, i64>(10)? != 0,
         own_permissions: r.get::<_, i64>(11)? != 0,
+        relist: false,
+        live: false,
+        unavailable: None,
+        no_access: false,
     })
 }
 
@@ -1163,6 +1167,10 @@ mod tests {
             is_root: parent.is_none(),
             deleted: false,
             own_permissions: false,
+            relist: false,
+            live: false,
+            unavailable: None,
+            no_access: false,
         }
     }
 

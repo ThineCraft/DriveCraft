@@ -1380,6 +1380,10 @@ pub fn parse_item(v: &Value) -> Option<RemoteItem> {
         // its folder's permissions. The facet is there, possibly empty, even when the
         // item is not shared with anyone. The library's top folder always starts one.
         own_permissions: !is_root && v.get("shared").is_some_and(|s| !s.is_null()),
+        relist: false,
+        live: false,
+        unavailable: None,
+        no_access: false,
     })
 }
 

@@ -78,6 +78,15 @@ pub struct RemoteItem {
     /// some people who can open the library may not be able to open it. A seed leaves
     /// such items, and everything inside them, out.
     pub own_permissions: bool,
+    /// List this folder again with its children, rather than trusting the change feed
+    /// for them.
+    pub relist: bool,
+    /// Being edited live in ShareCraft, so a save from the live session may still come.
+    pub live: bool,
+    /// The server's reason the content cannot be fetched now. Local copies are kept.
+    pub unavailable: Option<String>,
+    /// With `deleted`: removed because the person lost access, not deleted on the server.
+    pub no_access: bool,
 }
 
 /// Who or what a permission is given to.
@@ -208,6 +217,9 @@ pub enum RemoteError {
     /// The server knows the item but will not let the signed-in person have it.
     #[error("access denied: {0}")]
     Forbidden(String),
+    /// The item is being edited live, so the change cannot be written now.
+    #[error("being edited: {0}")]
+    BeingEdited(String),
     #[error("{0}")]
     Other(String),
 }
