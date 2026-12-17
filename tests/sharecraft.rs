@@ -596,3 +596,29 @@ async fn sync_round_trip_through_engine() {
     let r = rig.run().await.unwrap();
     assert_eq!((r.uploaded, r.downloaded, r.deleted_local, r.deleted_remote), (0, 0, 0, 0));
 }
+
+#[tokio::test]
+async fn upload_with_no_stored_version_never_overwrites_a_server_revision() {
+    let fake = FakeShareCraft::start().await;
+    fake.put("a.txt", b"server v1");
+    let rig = Rig::sharecraft(&fake);
+    rig.run().await.unwrap();
+
+    // The catalog has lost the version tag of a file that has revisions on the server.
+    let conn = rig.cat.connection("lib").unwrap().unwrap();
+    let local = rig.cat.local_by_path(conn.id, "a.txt").unwrap().unwrap();
+    let mut row = rig.cat.remote_get(conn.id, &local.id).unwrap().unwrap();
+    row.etag = None;
+    rig.cat.upsert_remote_clean(&conn, &row).unwrap();
+
+    // A change made here is sent with no base. The server answers 409 for that (a missing
+    // base is only right for a file with no revision), so nothing is overwritten.
+    rig.write("a.txt", "PC edit");
+    let before = fake.upload_starts().len();
+    let r = rig.run().await.unwrap();
+    let starts = fake.upload_starts();
+    assert!(starts.len() > before && starts[before].get("base").is_none(), "{starts:?}");
+    assert_eq!(fake.read("a.txt").unwrap(), b"server v1", "the server's version stands");
+    assert_eq!((r.uploaded, r.failed), (0, 0), "{:?}", r.warnings);
+    assert!(r.conflicts >= 1, "kept as a conflict, not sent over the top");
+}
