@@ -538,6 +538,17 @@ impl Catalog {
         Ok(())
     }
 
+    /// Parents of items waiting to be placed that the catalog has no row for.
+    pub fn unknown_parents(&self, conn_id: i64) -> Result<Vec<String>> {
+        let mut st = self.db.prepare(
+            "SELECT DISTINCT r.parent_id FROM remote_items r
+             WHERE r.conn_id = ?1 AND r.dirty = 1 AND r.deleted = 0 AND r.is_root = 0 AND r.parent_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM remote_items p WHERE p.conn_id = r.conn_id AND p.id = r.parent_id)",
+        )?;
+        let rows = st.query_map([conn_id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Folders the server asked to have listed again, with their children.
     pub fn relist_pending(&self, conn_id: i64) -> Result<Vec<RemoteItem>> {
         let mut st = self.db.prepare(&format!(

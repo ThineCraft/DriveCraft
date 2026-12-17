@@ -14,6 +14,8 @@ pub mod site;
 pub mod remote;
 pub mod auth;
 pub mod graph;
+pub mod sharecraft;
+pub mod any_remote;
 pub mod hashing;
 pub mod synclink;
 pub mod sysinfo;

@@ -313,4 +313,10 @@ pub trait Remote: Send + Sync {
         drive_id: &str,
         parent_id: &str,
     ) -> impl Future<Output = RemoteResult<Vec<RemoteItem>>> + Send;
+
+    /// The run is over. A server that groups the writes of a run (ShareCraft, for a GitHub
+    /// library) is told here; for any other, nothing happens.
+    fn end_run(&self) -> impl Future<Output = RemoteResult<()>> + Send {
+        async { Ok(()) }
+    }
 }

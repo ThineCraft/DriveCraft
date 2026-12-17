@@ -1,6 +1,8 @@
 //! An in-memory file server for testing the engine without Microsoft 365.
 #![allow(dead_code)]
 
+pub mod sharecraft_standin;
+
 use drivecraft::quickxor::hash_bytes;
 use drivecraft::remote::*;
 use std::collections::{HashMap, HashSet};

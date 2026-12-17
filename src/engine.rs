@@ -443,6 +443,15 @@ impl<'a, R: Remote> Engine<'a, R> {
         self.problem(Kind::Failed, path, None, shown);
     }
 
+    /// A ShareCraft key that was removed (or has expired) ends the run: every other request would
+    /// be refused too, and nothing may be judged from what could not be read.
+    fn stop_if_signed_out(&self, e: &RemoteError) -> Result<()> {
+        if self.conn.service == Service::ShareCraft && matches!(e, RemoteError::Unauthorized(_)) {
+            bail!("the run stopped: {e}");
+        }
+        Ok(())
+    }
+
     fn abs(&self, rel: &str) -> PathBuf {
         join_rel(&self.root, rel)
     }
@@ -453,6 +462,12 @@ impl<'a, R: Remote> Engine<'a, R> {
 
     pub async fn run(mut self) -> Result<Report> {
         let outcome = self.work().await;
+        if !self.opts.dry_run {
+            // A server that groups the writes of one run is told the run is over.
+            if let Err(e) = self.remote.end_run().await {
+                (self.log)(&format!("warning: the server could not be told the run ended: {e}"));
+            }
+        }
         if outcome.is_ok() && self.in_explorer && !self.opts.dry_run && self.report.changes() > 0 {
             // A change inside a folder makes Windows show the folder as pending.
             let _ = crate::explorer::mark_folders(self.cat, &self.conn);
@@ -819,11 +834,45 @@ impl<'a, R: Remote> Engine<'a, R> {
             self.cat.set_last_full(self.id(), problems::unix_now())?;
         }
         self.conn = self.cat.connection_by_id(self.id())?;
+        self.fetch_unknown_parents().await?;
         self.relist_folders().await?;
         self.conn = self.cat.connection_by_id(self.id())?;
         Ok(())
     }
 
+    /// A person with access to a file deep inside a folder they cannot open themselves is
+    /// told about the file and not about the folders above it. Read those by their ids, up
+    /// the chain, so that the file can be placed. An unreadable one leaves the file
+    /// unplaced, as for anything inside a part of the library not synchronized.
+    async fn fetch_unknown_parents(&mut self) -> Result<()> {
+        if self.opts.dry_run || self.conn.service != Service::ShareCraft {
+            return Ok(());
+        }
+        let mut tried: HashSet<String> = HashSet::new();
+        loop {
+            let wanted: Vec<String> = self
+                .cat
+                .unknown_parents(self.id())?
+                .into_iter()
+                .filter(|id| !tried.contains(id))
+                .collect();
+            if wanted.is_empty() {
+                return Ok(());
+            }
+            let mut found = Vec::new();
+            for id in wanted {
+                tried.insert(id.clone());
+                match self.remote.item(&self.conn.drive_id, &id).await {
+                    Ok(item) => found.push(item),
+                    Err(e @ RemoteError::Unauthorized(_)) => return Err(e).context("reading a folder by its identifier"),
+                    Err(e) => (self.log)(&format!("a folder above a changed item could not be read ({e}); the item is left out")),
+                }
+            }
+            // Recorded as the feed would have, with no change to where the feed goes on from.
+            self.cat.apply_delta_page(&self.conn, &found, None, None)?;
+            self.conn = self.cat.connection_by_id(self.id())?;
+        }
+    }
     /// A ShareCraft library whose last full listing is more than a day old is listed
     /// from scratch, so that what the change feed never reported (access taken away
     /// by a role change, say) is found. The listing replaces the bookmark only when it
@@ -1333,6 +1382,7 @@ impl<'a, R: Remote> Engine<'a, R> {
                 }
                 Err(e) => {
                     let _ = std::fs::remove_file(&tmp);
+                    self.stop_if_signed_out(&e)?;
                     self.fail_at(&d.rel, e);
                 }
             }
@@ -1705,7 +1755,10 @@ impl<'a, R: Remote> Engine<'a, R> {
                     )?;
                     self.report.remote_folders_created += 1;
                 }
-                Err(e) => self.fail_at(&rel, e),
+                Err(e) => {
+                    self.stop_if_signed_out(&e)?;
+                    self.fail_at(&rel, e)
+                }
             }
         }
 
@@ -1740,7 +1793,10 @@ impl<'a, R: Remote> Engine<'a, R> {
                     self.record(&row)?;
                     self.report.moved_remote += 1;
                 }
-                Err(e) => self.fail_at(&l.rel_path, e),
+                Err(e) => {
+                    self.stop_if_signed_out(&e)?;
+                    self.fail_at(&l.rel_path, e)
+                }
             }
         }
 
@@ -1887,7 +1943,10 @@ impl<'a, R: Remote> Engine<'a, R> {
                         l.rel_path
                     ));
                 }
-                Err(e) => self.fail_at(&l.rel_path, e),
+                Err(e) => {
+                    self.stop_if_signed_out(&e)?;
+                    self.fail_at(&l.rel_path, e)
+                }
             }
         }
         Ok(())
@@ -1968,7 +2027,10 @@ impl<'a, R: Remote> Engine<'a, R> {
                     self.problem(Kind::BeingEdited, &u.rel, None, BEING_EDITED);
                     self.warn(format!("{} is being edited in ShareCraft; it will be sent when the editing ends", u.rel));
                 }
-                Err(e) => self.fail_at(&u.rel, e),
+                Err(e) => {
+                    self.stop_if_signed_out(&e)?;
+                    self.fail_at(&u.rel, e)
+                }
             }
         }
         Ok(())
@@ -2079,6 +2141,7 @@ impl<'a, R: Remote> Engine<'a, R> {
                                         Some(item.id)
                                     }
                                     Err(e) => {
+                                        self.stop_if_signed_out(&e)?;
                                         self.fail_at(&rel, e);
                                         walk.skip_current_dir();
                                         continue;
