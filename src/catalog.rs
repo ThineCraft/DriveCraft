@@ -11,6 +11,7 @@ use crate::remote::{HashKind, ItemKind, RemoteItem};
 use crate::site::Service;
 use anyhow::{Context, Result};
 use rusqlite::{params, OptionalExtension, Row};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +64,19 @@ pub struct Connection {
     pub service: Service,
     /// The checksum this connection's files are compared with.
     pub hash_kind: HashKind,
+    /// Nothing is ever sent to this library; local changes are kept and listed.
+    pub read_only: bool,
+    /// When the library was last listed in full (Unix seconds); `None` if never recorded.
+    pub last_full: Option<i64>,
+}
+
+/// What a folder listing changed in the catalog.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Listed {
+    /// Items that were new or different.
+    pub changed: u64,
+    /// Known items the listing did not hold.
+    pub lost: u64,
 }
 
 /// What this machine recorded about an item the last time it was synchronized.
@@ -194,14 +208,35 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // before ShareCraft existed are all Microsoft connections with QuickXorHash.
     ("connections", "service", "TEXT NOT NULL DEFAULT 'microsoft'"),
     ("connections", "hash_kind", "TEXT NOT NULL DEFAULT 'quickxor'"),
+    // A library DriveCraft must never write to, and when it was last listed in full.
+    ("connections", "read_only", "INTEGER NOT NULL DEFAULT 0"),
+    ("connections", "last_full_at", "INTEGER"),
+    // What the server said about an item: list it again with its children, it is being
+    // edited live, the reason its content cannot be had now, and (with `deleted`) that it
+    // went because access was lost. Not the same as `no_access`, which is the server
+    // refusing this person an item.
+    ("remote_items", "relist", "INTEGER NOT NULL DEFAULT 0"),
+    ("remote_items", "live", "INTEGER NOT NULL DEFAULT 0"),
+    ("remote_items", "unavailable", "TEXT"),
+    ("remote_items", "lost_access", "INTEGER NOT NULL DEFAULT 0"),
 ];
+
+/// Record an item the server described. It is not yet reconciled with disk.
+const UPSERT_DIRTY: &str = "INSERT INTO remote_items(conn_id, id, parent_id, name, kind, size, etag, ctag, hash, mtime_ns, is_root, deleted, dirty, seen, own_perms, relist, live, unavailable)
+     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,1,?12,?13,?14,?15,?16)
+     ON CONFLICT(conn_id, id) DO UPDATE SET
+       parent_id=excluded.parent_id, name=excluded.name, kind=excluded.kind, size=excluded.size,
+       etag=excluded.etag, ctag=excluded.ctag, hash=excluded.hash, mtime_ns=excluded.mtime_ns,
+       is_root=excluded.is_root, deleted=0, dirty=1, seen=excluded.seen,
+       own_perms=excluded.own_perms, relist=excluded.relist, live=excluded.live,
+       unavailable=excluded.unavailable, lost_access=0, no_access=0, from_seed=0";
 
 /// A seed's restricted folder that this person was refused is asked about again
 /// after this long, in case they have been given access since.
 pub const RECHECK_WITHHELD_SECS: i64 = 24 * 60 * 60;
 
 const REMOTE_COLS: &str =
-    "id, parent_id, name, kind, size, etag, ctag, hash, mtime_ns, is_root, deleted, own_perms";
+    "id, parent_id, name, kind, size, etag, ctag, hash, mtime_ns, is_root, deleted, own_perms, relist, live, unavailable, lost_access";
 
 fn remote_from_row(r: &Row) -> rusqlite::Result<RemoteItem> {
     Ok(RemoteItem {
@@ -217,10 +252,10 @@ fn remote_from_row(r: &Row) -> rusqlite::Result<RemoteItem> {
         is_root: r.get::<_, i64>(9)? != 0,
         deleted: r.get::<_, i64>(10)? != 0,
         own_permissions: r.get::<_, i64>(11)? != 0,
-        relist: false,
-        live: false,
-        unavailable: None,
-        no_access: false,
+        relist: r.get::<_, i64>(12)? != 0,
+        live: r.get::<_, i64>(13)? != 0,
+        unavailable: r.get(14)?,
+        no_access: r.get::<_, i64>(15)? != 0,
     })
 }
 
@@ -238,7 +273,7 @@ fn local_from_row(r: &Row) -> rusqlite::Result<LocalRow> {
     })
 }
 
-const CONN_COLS: &str = "id, name, drive_id, web_url, local_path, mode, delta_link, cursor, generation, resyncing, last_sync, perms_known, service, hash_kind";
+const CONN_COLS: &str = "id, name, drive_id, web_url, local_path, mode, delta_link, cursor, generation, resyncing, last_sync, perms_known, service, hash_kind, read_only, last_full_at";
 
 fn conn_from_row(r: &Row) -> rusqlite::Result<Connection> {
     Ok(Connection {
@@ -256,6 +291,8 @@ fn conn_from_row(r: &Row) -> rusqlite::Result<Connection> {
         perms_known: r.get::<_, i64>(11)? != 0,
         service: Service::parse(&r.get::<_, String>(12)?).unwrap_or(Service::SharePoint),
         hash_kind: HashKind::parse(&r.get::<_, String>(13)?).unwrap_or(HashKind::QuickXor),
+        read_only: r.get::<_, i64>(14)? != 0,
+        last_full: r.get(15)?,
     })
 }
 
@@ -369,6 +406,24 @@ impl Catalog {
         Ok(())
     }
 
+    /// Mark a library as one DriveCraft must never write to (or clear the mark).
+    pub fn set_read_only(&self, id: i64, read_only: bool) -> Result<()> {
+        self.db.execute(
+            "UPDATE connections SET read_only = ? WHERE id = ?",
+            params![read_only as i64, id],
+        )?;
+        Ok(())
+    }
+
+    /// Record when the library was last listed in full.
+    pub fn set_last_full(&self, id: i64, unix_secs: i64) -> Result<()> {
+        self.db.execute(
+            "UPDATE connections SET last_full_at = ? WHERE id = ?",
+            params![unix_secs, id],
+        )?;
+        Ok(())
+    }
+
     pub fn set_last_sync(&self, id: i64, unix_secs: i64) -> Result<()> {
         self.db.execute(
             "UPDATE connections SET last_sync = ? WHERE id = ?",
@@ -391,17 +446,9 @@ impl Catalog {
         {
             // The change feed mentioning an item is the server saying this person can
             // see it now: any "no access" mark from before is dropped and it is tried again.
-            let mut upsert = tx.prepare_cached(
-                "INSERT INTO remote_items(conn_id, id, parent_id, name, kind, size, etag, ctag, hash, mtime_ns, is_root, deleted, dirty, seen, own_perms)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,1,?12,?13)
-                 ON CONFLICT(conn_id, id) DO UPDATE SET
-                   parent_id=excluded.parent_id, name=excluded.name, kind=excluded.kind, size=excluded.size,
-                   etag=excluded.etag, ctag=excluded.ctag, hash=excluded.hash, mtime_ns=excluded.mtime_ns,
-                   is_root=excluded.is_root, deleted=0, dirty=1, seen=excluded.seen,
-                   own_perms=excluded.own_perms, no_access=0, from_seed=0",
-            )?;
+            let mut upsert = tx.prepare_cached(UPSERT_DIRTY)?;
             let mut mark_deleted = tx.prepare_cached(
-                "UPDATE remote_items SET deleted = 1, dirty = 1, seen = ?3 WHERE conn_id = ?1 AND id = ?2",
+                "UPDATE remote_items SET deleted = 1, dirty = 1, seen = ?3, lost_access = ?4 WHERE conn_id = ?1 AND id = ?2",
             )?;
             // A part of the library a seed left out, mentioned by the feed: ask about
             // it again on this run, since this person may have been given access.
@@ -409,7 +456,7 @@ impl Catalog {
             let mut forget = tx.prepare_cached("DELETE FROM withheld WHERE conn_id = ?1 AND id = ?2")?;
             for it in items {
                 if it.deleted {
-                    mark_deleted.execute(params![conn.id, it.id, conn.generation])?;
+                    mark_deleted.execute(params![conn.id, it.id, conn.generation, it.no_access as i64])?;
                     forget.execute(params![conn.id, it.id])?;
                 } else {
                     recheck.execute(params![conn.id, it.id])?;
@@ -426,7 +473,10 @@ impl Catalog {
                         it.mtime_ns,
                         it.is_root as i64,
                         conn.generation,
-                        it.own_permissions as i64
+                        it.own_permissions as i64,
+                        it.relist as i64,
+                        it.live as i64,
+                        it.unavailable
                     ])?;
                 }
             }
@@ -439,9 +489,11 @@ impl Catalog {
             }
             if conn.resyncing {
                 // A full rescan has finished: anything it did not mention no longer exists.
+                // ShareCraft does not say why: the person may have lost access instead, which
+                // is handled the same way for what has not been changed here.
                 tx.execute(
-                    "UPDATE remote_items SET deleted = 1, dirty = 1 WHERE conn_id = ? AND seen < ? AND deleted = 0",
-                    params![conn.id, conn.generation],
+                    "UPDATE remote_items SET deleted = 1, dirty = 1, lost_access = ?3 WHERE conn_id = ?1 AND seen < ?2 AND deleted = 0",
+                    params![conn.id, conn.generation, (conn.service == Service::ShareCraft) as i64],
                 )?;
             }
             tx.execute(
@@ -456,6 +508,94 @@ impl Catalog {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Folders the server asked to have listed again, with their children.
+    pub fn relist_pending(&self, conn_id: i64) -> Result<Vec<RemoteItem>> {
+        let mut st = self.db.prepare(&format!(
+            "SELECT {REMOTE_COLS} FROM remote_items WHERE conn_id = ? AND relist = 1 AND deleted = 0"
+        ))?;
+        let rows = st.query_map([conn_id], remote_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Take a complete listing of one folder's whole subtree (`listed` holds everything
+    /// beneath `folder_id`, folders included, but not the folder itself). Items that are
+    /// new or different are recorded for reconciling with disk; known items beneath the
+    /// folder that the listing does not hold are marked gone because access was lost.
+    /// All of it happens at once, so a listing that failed part-way never gets here.
+    pub fn apply_listing(&self, conn: &Connection, folder_id: &str, listed: &[RemoteItem]) -> Result<Listed> {
+        let tx = self.db.unchecked_transaction()?;
+        let mut out = Listed::default();
+        {
+            let mut upsert = tx.prepare_cached(UPSERT_DIRTY)?;
+            for it in listed.iter().filter(|it| !it.deleted) {
+                let known: Option<RemoteItem> = tx
+                    .prepare_cached(&format!("SELECT {REMOTE_COLS} FROM remote_items WHERE conn_id = ? AND id = ?"))?
+                    .query_row(params![conn.id, it.id], remote_from_row)
+                    .optional()?;
+                let same = known.as_ref().is_some_and(|k| {
+                    !k.deleted
+                        && k.parent_id == it.parent_id
+                        && k.name == it.name
+                        && k.kind == it.kind
+                        && k.size == it.size
+                        && k.etag == it.etag
+                        && k.ctag == it.ctag
+                        && k.hash == it.hash
+                        && k.live == it.live
+                        && k.unavailable == it.unavailable
+                });
+                if same {
+                    continue;
+                }
+                upsert.execute(params![
+                    conn.id,
+                    it.id,
+                    it.parent_id,
+                    it.name,
+                    it.kind.as_str(),
+                    it.size as i64,
+                    it.etag,
+                    it.ctag,
+                    it.hash,
+                    it.mtime_ns,
+                    it.is_root as i64,
+                    conn.generation,
+                    it.own_permissions as i64,
+                    0i64,
+                    it.live as i64,
+                    it.unavailable
+                ])?;
+                out.changed += 1;
+            }
+            let have: HashSet<&str> = listed.iter().filter(|it| !it.deleted).map(|it| it.id.as_str()).collect();
+            let below: Vec<String> = tx
+                .prepare(
+                    "WITH RECURSIVE below(id) AS (
+                       SELECT id FROM remote_items WHERE conn_id = ?1 AND parent_id = ?2 AND deleted = 0 AND is_root = 0
+                       UNION
+                       SELECT r.id FROM remote_items r JOIN below b ON r.parent_id = b.id
+                       WHERE r.conn_id = ?1 AND r.deleted = 0 AND r.is_root = 0)
+                     SELECT id FROM below",
+                )?
+                .query_map(params![conn.id, folder_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut gone = tx.prepare_cached(
+                "UPDATE remote_items SET deleted = 1, dirty = 1, lost_access = 1 WHERE conn_id = ?1 AND id = ?2",
+            )?;
+            for id in below.iter().filter(|id| !have.contains(id.as_str())) {
+                gone.execute(params![conn.id, id])?;
+                out.lost += 1;
+            }
+            let mut done = tx.prepare_cached("UPDATE remote_items SET relist = 0 WHERE conn_id = ?1 AND id = ?2")?;
+            done.execute(params![conn.id, folder_id])?;
+            for id in have.iter() {
+                done.execute(params![conn.id, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(out)
     }
 
     /// Forget the change bookmark and start a full rescan. Items the rescan does not
@@ -563,12 +703,13 @@ impl Catalog {
     pub fn upsert_remote_clean(&self, conn: &Connection, it: &RemoteItem) -> Result<()> {
         self.db
             .prepare_cached(
-                "INSERT INTO remote_items(conn_id, id, parent_id, name, kind, size, etag, ctag, hash, mtime_ns, is_root, deleted, dirty, seen)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,0,?12)
+                "INSERT INTO remote_items(conn_id, id, parent_id, name, kind, size, etag, ctag, hash, mtime_ns, is_root, deleted, dirty, seen, live)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,0,?12,?13)
                  ON CONFLICT(conn_id, id) DO UPDATE SET
                    parent_id=excluded.parent_id, name=excluded.name, kind=excluded.kind, size=excluded.size,
                    etag=excluded.etag, ctag=excluded.ctag, hash=excluded.hash, mtime_ns=excluded.mtime_ns,
-                   deleted=0, dirty=0, seen=excluded.seen, no_access=0, from_seed=0",
+                   deleted=0, dirty=0, seen=excluded.seen, no_access=0, from_seed=0,
+                   relist=0, live=excluded.live, unavailable=NULL, lost_access=0",
             )?
             .execute(params![
                 conn.id,
@@ -582,7 +723,8 @@ impl Catalog {
                 it.hash,
                 it.mtime_ns,
                 it.is_root as i64,
-                conn.generation
+                conn.generation,
+                it.live as i64
             ])?;
         Ok(())
     }

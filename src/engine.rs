@@ -15,6 +15,7 @@ use crate::problems::{self, Kind, Problem};
 use crate::paths::{self, child_rel, depth, file_name_rel, join_rel, parent_rel};
 use crate::hashing::hash_file;
 use crate::remote::{Downloaded, ItemKind, Remote, RemoteError, RemoteItem, UploadTarget};
+use crate::site::Service;
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
@@ -298,6 +299,13 @@ pub struct Engine<'a, R: Remote> {
     seed_permissions: bool,
 }
 
+/// ShareCraft libraries are listed in full again when the last full listing is older than this.
+const FULL_RELIST_SECS: i64 = 24 * 60 * 60;
+
+const LOST_ACCESS: &str = "You no longer have access to this file in the library. Your changes are kept here.";
+const BEING_EDITED: &str = "Being edited in ShareCraft. Your change will be sent when the editing ends.";
+const READ_ONLY: &str = "This library is read-only. Your change is kept here and was not sent.";
+
 /// "1 file", "2,000 files".
 fn files(n: u64) -> String {
     format!("{} file{}", count(n), if n == 1 { "" } else { "s" })
@@ -466,6 +474,9 @@ impl<'a, R: Remote> Engine<'a, R> {
     async fn work(&mut self) -> Result<()> {
         match self.conn.mode {
             Mode::Ingest => {
+                if self.conn.read_only {
+                    bail!("this library is read-only, so nothing can be ingested into it");
+                }
                 if !self.root.is_dir() {
                     bail!("source folder {} was not found", self.root.display());
                 }
@@ -752,6 +763,8 @@ impl<'a, R: Remote> Engine<'a, R> {
         let mut resynced = false;
         let mut next_progress = 5000;
         let scan_started = std::time::Instant::now();
+        let mut full_done = false;
+        self.full_relist_if_due()?;
         loop {
             self.conn = self.cat.connection_by_id(self.id())?;
             let link = self.conn.cursor.clone().or(self.conn.delta_link.clone());
@@ -776,6 +789,9 @@ impl<'a, R: Remote> Engine<'a, R> {
                 Err(e) => return Err(e).context("reading changes from the server"),
             };
             first_after_seed = false;
+            if page.delta_link.is_some() && self.conn.delta_link.is_none() {
+                full_done = true;
+            }
             self.cat.apply_delta_page(
                 &self.conn,
                 &page.items,
@@ -799,8 +815,88 @@ impl<'a, R: Remote> Engine<'a, R> {
                 bail!("the server's change feed ended without a bookmark");
             }
         }
+        if full_done && !self.opts.dry_run {
+            self.cat.set_last_full(self.id(), problems::unix_now())?;
+        }
+        self.conn = self.cat.connection_by_id(self.id())?;
+        self.relist_folders().await?;
         self.conn = self.cat.connection_by_id(self.id())?;
         Ok(())
+    }
+
+    /// A ShareCraft library whose last full listing is more than a day old is listed
+    /// from scratch, so that what the change feed never reported (access taken away
+    /// by a role change, say) is found. The listing replaces the bookmark only when it
+    /// completes, and only then are the items it lacks judged.
+    fn full_relist_if_due(&mut self) -> Result<()> {
+        if self.opts.dry_run || self.conn.service != Service::ShareCraft {
+            return Ok(());
+        }
+        if self.conn.delta_link.is_none() || self.conn.cursor.is_some() || self.conn.resyncing {
+            return Ok(());
+        }
+        let now = problems::unix_now();
+        match self.conn.last_full {
+            // Never dated (the bookmark came from a seed): count the day from now.
+            None => self.cat.set_last_full(self.id(), now)?,
+            Some(then) if now - then >= FULL_RELIST_SECS => {
+                (self.log)("listing the whole library again (the last full listing was over a day ago)");
+                self.cat.begin_resync(self.id())?;
+            }
+            Some(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Folders the server asked to have listed again (the library root among them):
+    /// list each with everything beneath it, and judge what is known there against that.
+    /// A listing that fails part-way changes nothing.
+    async fn relist_folders(&mut self) -> Result<()> {
+        for folder in self.cat.relist_pending(self.id())? {
+            // An earlier listing may have covered this one already.
+            if !self.cat.remote_get(self.id(), &folder.id)?.is_some_and(|f| f.relist && !f.deleted) {
+                continue;
+            }
+            self.stage(format!("Listing {} again", if folder.is_root { "the library" } else { folder.name.as_str() }));
+            match self.list_subtree(&folder.id).await {
+                Ok(items) => {
+                    let done = self.cat.apply_listing(&self.conn, &folder.id, &items)?;
+                    self.report.scanned += items.len() as u64;
+                    (self.log)(&format!(
+                        "listed {} again: {} items, {} new or changed, {} no longer there",
+                        folder.name,
+                        items.len(),
+                        done.changed,
+                        done.lost
+                    ));
+                }
+                Err(e @ RemoteError::Unauthorized(_)) => return Err(e).context("listing a folder again"),
+                Err(e) => self.warn(format!(
+                    "could not list {} again ({e}); nothing was judged from it, trying again next time",
+                    folder.name
+                )),
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything beneath a folder, folder by folder. Any failure fails the whole listing.
+    async fn list_subtree(&self, folder_id: &str) -> Result<Vec<RemoteItem>, RemoteError> {
+        let mut found = Vec::new();
+        let mut queue = vec![folder_id.to_string()];
+        while let Some(id) = queue.pop() {
+            for kid in self.remote.children(&self.conn.drive_id, &id).await? {
+                if kid.deleted {
+                    continue;
+                }
+                if kid.kind == ItemKind::Folder {
+                    queue.push(kid.id.clone());
+                }
+                found.push(kid);
+            }
+            self.stage_so_far(|| format!("Listing a folder again: {} items so far", count(found.len() as u64)));
+        }
+        Ok(found)
     }
 
     // ---- step 2: bring the local folder in line with the server --------------
@@ -844,6 +940,12 @@ impl<'a, R: Remote> Engine<'a, R> {
                 }
                 continue;
             }
+            // The library cannot hand it over now. Whatever is here stays, and it is looked
+            // at again next time (it stays waiting for that).
+            if let Some(why) = it.unavailable.clone() {
+                self.problem(Kind::Unavailable, &path, None, why);
+                continue;
+            }
             let r = match it.kind {
                 ItemKind::Folder => self.apply_folder(&path, &it),
                 ItemKind::File => self.apply_file(&path, &it, &mut downloads),
@@ -863,7 +965,8 @@ impl<'a, R: Remote> Engine<'a, R> {
 
         dead.sort_by_key(|(l, _)| std::cmp::Reverse(l.as_ref().map(|l| depth(&l.rel_path)).unwrap_or(0)));
         for (l, it) in dead {
-            if let Err(e) = self.apply_deleted(l, &it) {
+            let done = if it.no_access { self.apply_lost(l, &it) } else { self.apply_deleted(l, &it) };
+            if let Err(e) = done {
                 self.fail_at(&it.name, format!("{e:#}"));
             }
         }
@@ -1261,6 +1364,64 @@ impl<'a, R: Remote> Engine<'a, R> {
         Ok(())
     }
 
+    /// A file the person no longer has access to: an unchanged copy is removed; one
+    /// changed here is kept, listed, and no longer tracked.
+    fn drop_lost_file(&mut self, l: &LocalRow) -> Result<()> {
+        let abs = self.abs(&l.rel_path);
+        let Some(st) = stat(&abs) else { return Ok(()) };
+        if st.is_dir {
+            return Ok(());
+        }
+        if st.size != l.size || st.mtime_ns != l.mtime_ns {
+            self.problem(Kind::NoAccess, &l.rel_path, Some(l.rel_path.clone()), LOST_ACCESS);
+            self.warn(format!(
+                "access to {} was lost but it has been changed here; it was kept and is no longer synchronized",
+                l.rel_path
+            ));
+            return Ok(());
+        }
+        std::fs::remove_file(&abs)?;
+        self.report.deleted_local += 1;
+        Ok(())
+    }
+
+    /// An item gone because access to it was lost (D268), as opposed to deleted. Folders
+    /// are removed only if nothing kept is left inside.
+    fn apply_lost(&mut self, local: Option<LocalRow>, it: &RemoteItem) -> Result<()> {
+        let Some(l) = local else {
+            if !self.opts.dry_run {
+                self.cat.purge_remote(self.id(), &it.id)?;
+            }
+            return Ok(());
+        };
+        self.note(format!("remove {} (access to it was lost)", l.rel_path));
+        if self.opts.dry_run {
+            self.report.deleted_local += 1;
+            return Ok(());
+        }
+        match l.kind {
+            ItemKind::Folder => {
+                for child in self.cat.local_under(self.id(), &l.rel_path)? {
+                    if child.kind == ItemKind::Folder {
+                        let _ = std::fs::remove_dir(self.abs(&child.rel_path));
+                    } else {
+                        self.drop_lost_file(&child)?;
+                    }
+                    self.cat.local_delete(self.id(), &child.id)?;
+                    self.cat.purge_remote(self.id(), &child.id)?;
+                }
+                let abs = self.abs(&l.rel_path);
+                if abs.is_dir() && std::fs::remove_dir(&abs).is_ok() {
+                    self.report.deleted_local += 1;
+                }
+            }
+            _ => self.drop_lost_file(&l)?,
+        }
+        self.cat.local_delete(self.id(), &l.id)?;
+        self.cat.purge_remote(self.id(), &it.id)?;
+        Ok(())
+    }
+
     fn apply_deleted(&mut self, local: Option<LocalRow>, it: &RemoteItem) -> Result<()> {
         let Some(l) = local else {
             if !self.opts.dry_run {
@@ -1472,6 +1633,47 @@ impl<'a, R: Remote> Engine<'a, R> {
             missing.retain(|l| !moved_ids.contains(&l.id));
         }
 
+        // A library that cannot be written to: everything done here stays here, listed.
+        if self.conn.read_only {
+            let mut held: Vec<String> = Vec::new();
+            held.extend(new_dirs.iter().cloned());
+            held.extend(new_files.iter().map(|(rel, _)| rel.clone()));
+            held.extend(moves.iter().map(|(_, rel, _)| rel.clone()));
+            for (l, st) in &changed {
+                if !self.touched_only(l, st) {
+                    held.push(l.rel_path.clone());
+                }
+            }
+            let gone_dirs: Vec<String> =
+                missing.iter().filter(|l| l.kind == ItemKind::Folder).map(|l| format!("{}/", l.rel_path)).collect();
+            held.extend(
+                missing
+                    .iter()
+                    .filter(|l| !gone_dirs.iter().any(|d| l.rel_path.starts_with(d.as_str())))
+                    .map(|l| l.rel_path.clone()),
+            );
+            for rel in held {
+                self.problem(Kind::ReadOnly, &rel, None, READ_ONLY);
+            }
+            return Ok(());
+        }
+
+        // Where access was lost, what was kept stays here: neither it nor the folders
+        // around it are sent as new.
+        let lost: Vec<String> = self
+            .cat
+            .problems(self.id())?
+            .into_iter()
+            .filter(|p| p.kind == Kind::NoAccess)
+            .map(|p| p.path)
+            .chain(self.report.problems.iter().filter(|p| p.kind == Kind::NoAccess).map(|p| p.path.clone()))
+            .collect();
+        if !lost.is_empty() {
+            let kept_here = |rel: &str| lost.iter().any(|p| p == rel || p.starts_with(&format!("{rel}/")));
+            new_dirs.retain(|rel| !kept_here(rel));
+            new_files.retain(|(rel, _)| !kept_here(rel));
+        }
+
         // New folders, parents first.
         for rel in new_dirs {
             self.note(format!("create folder {rel} on the server"));
@@ -1579,17 +1781,20 @@ impl<'a, R: Remote> Engine<'a, R> {
         for (l, st) in changed {
             let abs = self.abs(&l.rel_path);
             // Touched but identical: just remember the new timestamp.
-            if st.size == l.size {
-                if let (Ok((_, h)), Some(lh)) = (hash_file(self.conn.hash_kind, &abs), &l.hash) {
-                    if h == *lh {
-                        if !self.opts.dry_run {
-                            let mut row = l.clone();
-                            row.mtime_ns = st.mtime_ns;
-                            self.record(&row)?;
-                        }
-                        continue;
-                    }
+            if self.touched_only(&l, &st) {
+                if !self.opts.dry_run {
+                    let mut row = l.clone();
+                    row.mtime_ns = st.mtime_ns;
+                    self.record(&row)?;
                 }
+                continue;
+            }
+            // Being edited live: the session may still save, so nothing is sent now.
+            // It is looked at again each run, and goes once the editing has ended.
+            if self.cat.remote_get(self.id(), &l.id)?.is_some_and(|r| r.live) {
+                self.note(format!("hold {} (being edited in ShareCraft)", l.rel_path));
+                self.problem(Kind::BeingEdited, &l.rel_path, None, BEING_EDITED);
+                continue;
             }
             self.note(format!("upload {} ({} bytes, changed here)", l.rel_path, st.size));
             if self.opts.dry_run {
@@ -1686,6 +1891,15 @@ impl<'a, R: Remote> Engine<'a, R> {
         Ok(())
     }
 
+    /// Touched since it was synchronized, but the content is the same.
+    fn touched_only(&self, l: &LocalRow, st: &Stat) -> bool {
+        st.size == l.size
+            && matches!(
+                (hash_file(self.conn.hash_kind, &self.abs(&l.rel_path)), &l.hash),
+                (Ok((_, h)), Some(lh)) if h == *lh
+            )
+    }
+
     async fn run_uploads(&mut self, uploads: Vec<Upload>) -> Result<()> {
         if uploads.is_empty() {
             return Ok(());
@@ -1747,6 +1961,10 @@ impl<'a, R: Remote> Engine<'a, R> {
                         "{} was not uploaded: the server's copy changed as well. Nothing was overwritten.",
                         u.rel
                     ));
+                }
+                Err(RemoteError::BeingEdited(_)) => {
+                    self.problem(Kind::BeingEdited, &u.rel, None, BEING_EDITED);
+                    self.warn(format!("{} is being edited in ShareCraft; it will be sent when the editing ends", u.rel));
                 }
                 Err(e) => self.fail_at(&u.rel, e),
             }

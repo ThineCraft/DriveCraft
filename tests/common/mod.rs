@@ -38,6 +38,8 @@ struct State {
     perms_hidden: HashSet<String>,
     /// How many single items have been asked about.
     item_asks: u64,
+    /// Removals are being recorded as lost access rather than as deletions.
+    losing: bool,
 }
 
 pub struct FakeRemote {
@@ -151,6 +153,7 @@ impl State {
             if log {
                 let mut gone = e.item;
                 gone.deleted = true;
+                gone.no_access = self.losing;
                 self.log.push(gone);
             }
         }
@@ -420,6 +423,58 @@ impl FakeRemote {
         }
     }
 
+    /// Put an item (a file or folder, or the root as "") back in the change feed.
+    fn mention(&self, path: &str, change: impl FnOnce(&mut RemoteItem)) {
+        let mut st = self.st.lock().unwrap();
+        let id = if path.is_empty() { "root".to_string() } else { st.resolve(path).expect("exists") };
+        change(&mut st.items.get_mut(&id).unwrap().item);
+        st.record(&id);
+    }
+
+    /// The server asks for a folder (or the root, "") to be listed again with its children.
+    pub fn relist(&self, path: &str) {
+        let id = if path.is_empty() { "root".to_string() } else { self.id_of(path).expect("exists") };
+        let mut st = self.st.lock().unwrap();
+        let mut snap = st.items[&id].item.clone();
+        snap.relist = true;
+        st.log.push(snap);
+    }
+
+    /// Like `put`, but the change feed is not told.
+    pub fn put_silently(&self, path: &str, content: &[u8]) -> String {
+        let before = self.st.lock().unwrap().log.len();
+        let id = self.put(path, content);
+        self.st.lock().unwrap().log.truncate(before);
+        id
+    }
+
+    /// The item is being edited live (or no longer is); the feed says so.
+    pub fn set_live(&self, path: &str, live: bool) {
+        self.mention(path, |i| i.live = live);
+    }
+
+    /// The same, without telling the feed: only an upload finds out.
+    pub fn set_live_silently(&self, path: &str, live: bool) {
+        let mut st = self.st.lock().unwrap();
+        let id = st.resolve(path).expect("exists");
+        st.items.get_mut(&id).unwrap().item.live = live;
+    }
+
+    /// The server cannot hand the content over now, for this reason (or can again).
+    pub fn set_unavailable(&self, path: &str, why: Option<&str>) {
+        self.mention(path, |i| i.unavailable = why.map(String::from));
+    }
+
+    /// The signed-in person loses access to an item and everything inside it; the feed
+    /// reports each as removed because of that.
+    pub fn lose_access(&self, path: &str) {
+        let mut st = self.st.lock().unwrap();
+        let id = st.resolve(path).expect("exists");
+        st.losing = true;
+        st.remove_tree(&id, true);
+        st.losing = false;
+    }
+
     pub fn expire_bookmarks(&self) {
         self.st.lock().unwrap().expire_bookmarks = true;
     }
@@ -526,6 +581,9 @@ impl Remote for FakeRemote {
                     .items
                     .get(item_id)
                     .ok_or_else(|| RemoteError::NotFound(item_id.into()))?;
+                if cur.item.live {
+                    return Err(RemoteError::BeingEdited(item_id.into()));
+                }
                 if etag.is_some() && cur.item.etag.as_deref() != etag {
                     return Err(RemoteError::Conflict("changed on the server".into()));
                 }
