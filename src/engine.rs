@@ -13,7 +13,7 @@
 use crate::catalog::{Catalog, Connection, LocalRow, Mode};
 use crate::problems::{self, Kind, Problem};
 use crate::paths::{self, child_rel, depth, file_name_rel, join_rel, parent_rel};
-use crate::quickxor::hash_file;
+use crate::hashing::hash_file;
 use crate::remote::{Downloaded, ItemKind, Remote, RemoteError, RemoteItem, UploadTarget};
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
@@ -1077,7 +1077,7 @@ impl<'a, R: Remote> Engine<'a, R> {
                             self.queue_download(downloads, path, it);
                         } else {
                             // Changed in both places.
-                            let (_, h) = hash_file(&abs)?;
+                            let (_, h) = hash_file(self.conn.hash_kind, &abs)?;
                             if it.hash.as_deref() == Some(h.as_str()) {
                                 if !self.opts.dry_run {
                                     self.adopt(path, it, st)?;
@@ -1103,7 +1103,7 @@ impl<'a, R: Remote> Engine<'a, R> {
                     None => self.queue_download(downloads, path, it),
                     Some(st) if !st.is_dir => {
                         // A file is already here that DriveCraft did not record.
-                        let (size, h) = hash_file(&abs)?;
+                        let (size, h) = hash_file(self.conn.hash_kind, &abs)?;
                         let same = match &it.hash {
                             Some(rh) => *rh == h,
                             None => size == it.size,
@@ -1452,7 +1452,7 @@ impl<'a, R: Remote> Engine<'a, R> {
             for (rel, st) in new_files {
                 let mut matched = None;
                 if let Some(cands) = by_size.get(&st.size) {
-                    if let Ok((_, h)) = hash_file(&self.abs(&rel)) {
+                    if let Ok((_, h)) = hash_file(self.conn.hash_kind, &self.abs(&rel)) {
                         matched = cands
                             .iter()
                             .copied()
@@ -1580,7 +1580,7 @@ impl<'a, R: Remote> Engine<'a, R> {
             let abs = self.abs(&l.rel_path);
             // Touched but identical: just remember the new timestamp.
             if st.size == l.size {
-                if let (Ok((_, h)), Some(lh)) = (hash_file(&abs), &l.hash) {
+                if let (Ok((_, h)), Some(lh)) = (hash_file(self.conn.hash_kind, &abs), &l.hash) {
                     if h == *lh {
                         if !self.opts.dry_run {
                             let mut row = l.clone();
@@ -1928,7 +1928,7 @@ impl<'a, R: Remote> Engine<'a, R> {
             };
             match existing {
                 Some(r) if r.kind == ItemKind::File => {
-                    let (size, h) = hash_file(entry.path())?;
+                    let (size, h) = hash_file(self.conn.hash_kind, entry.path())?;
                     let same = match &r.hash {
                         Some(rh) => *rh == h,
                         None => r.size == size,

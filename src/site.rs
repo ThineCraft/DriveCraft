@@ -15,6 +15,24 @@ pub enum Service {
     ShareCraft,
 }
 
+impl Service {
+    /// The name kept in the catalog. Microsoft's name is `microsoft`, the value every
+    /// connection made before ShareCraft existed was given.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Service::SharePoint => "microsoft",
+            Service::ShareCraft => "sharecraft",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "microsoft" => Some(Service::SharePoint),
+            "sharecraft" => Some(Service::ShareCraft),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct Address {
     /// The host name alone, in lower case: `contoso.sharepoint.com`.

@@ -17,7 +17,7 @@ impl Machine {
     fn new(mode: Mode) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::open_in_memory().unwrap();
-        cat.add_connection("lib", "drive", "https://contoso.sharepoint.com/sites/T/Docs", &dir.path().join("files"), mode)
+        cat.add_connection("lib", "drive", "https://contoso.sharepoint.com/sites/T/Docs", &dir.path().join("files"), mode, drivecraft::site::Service::SharePoint, drivecraft::remote::HashKind::QuickXor)
             .unwrap();
         Self { cat, dir }
     }
@@ -157,7 +157,7 @@ fn a_seed_for_another_library_or_with_unsafe_names_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let cat = Catalog::open_in_memory().unwrap();
     let a = cat
-        .add_connection("a", "driveA", "https://x/a", &dir.path().join("a"), Mode::Archive)
+        .add_connection("a", "driveA", "https://x/a", &dir.path().join("a"), Mode::Archive, drivecraft::site::Service::SharePoint, drivecraft::remote::HashKind::QuickXor)
         .unwrap();
     let items = vec![
         drivecraft::remote::RemoteItem {
@@ -195,13 +195,13 @@ fn a_seed_for_another_library_or_with_unsafe_names_is_refused() {
     cat.export_seed(&a, &seed_file, 100, false).unwrap();
 
     let other = cat
-        .add_connection("b", "driveB", "https://x/b", &dir.path().join("b"), Mode::Archive)
+        .add_connection("b", "driveB", "https://x/b", &dir.path().join("b"), Mode::Archive, drivecraft::site::Service::SharePoint, drivecraft::remote::HashKind::QuickXor)
         .unwrap();
     let err = cat.import_seed(&other, &seed_file).unwrap_err();
     assert!(err.to_string().contains("different library"), "{err}");
 
     let same = cat
-        .add_connection("c", "driveA", "https://x/a", &dir.path().join("c"), Mode::Archive)
+        .add_connection("c", "driveA", "https://x/a", &dir.path().join("c"), Mode::Archive, drivecraft::site::Service::SharePoint, drivecraft::remote::HashKind::QuickXor)
         .unwrap();
     let err = cat.import_seed(&same, &seed_file).unwrap_err();
     assert!(err.to_string().contains("not safe"), "{err}");
@@ -509,7 +509,7 @@ fn on_disk(mode: Mode) -> (Machine, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("catalog.sqlite");
     let cat = Catalog::open(&path).unwrap();
-    cat.add_connection("lib", "drive", "https://contoso.sharepoint.com/sites/T/Docs", &dir.path().join("files"), mode)
+    cat.add_connection("lib", "drive", "https://contoso.sharepoint.com/sites/T/Docs", &dir.path().join("files"), mode, drivecraft::site::Service::SharePoint, drivecraft::remote::HashKind::QuickXor)
         .unwrap();
     (Machine { cat, dir }, path)
 }

@@ -324,7 +324,7 @@ mod tests {
     fn a_later_run_replaces_recurring_problems_and_keeps_lasting_ones() {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::open_in_memory().unwrap();
-        let conn = cat.add_connection("lib", "d", "https://x/lib", dir.path(), Mode::Sync).unwrap();
+        let conn = cat.add_connection("lib", "d", "https://x/lib", dir.path(), Mode::Sync, crate::site::Service::SharePoint, crate::remote::HashKind::QuickXor).unwrap();
         std::fs::write(dir.path().join("a (local copy).txt"), "mine").unwrap();
 
         cat.record_run(
@@ -362,7 +362,7 @@ mod tests {
     fn only_lasting_problems_can_be_dismissed() {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::open_in_memory().unwrap();
-        let conn = cat.add_connection("lib", "d", "https://x/lib", dir.path(), Mode::Sync).unwrap();
+        let conn = cat.add_connection("lib", "d", "https://x/lib", dir.path(), Mode::Sync, crate::site::Service::SharePoint, crate::remote::HashKind::QuickXor).unwrap();
         std::fs::write(dir.path().join("long.txt"), "x").unwrap();
         cat.record_run(
             &conn,

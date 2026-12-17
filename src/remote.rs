@@ -32,6 +32,30 @@ impl ItemKind {
     }
 }
 
+/// The content checksum a connection uses: QuickXorHash for Microsoft libraries,
+/// SHA-256 for ShareCraft libraries (D251).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HashKind {
+    QuickXor,
+    Sha256,
+}
+
+impl HashKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HashKind::QuickXor => "quickxor",
+            HashKind::Sha256 => "sha256",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "quickxor" => Some(HashKind::QuickXor),
+            "sha256" => Some(HashKind::Sha256),
+            _ => None,
+        }
+    }
+}
+
 /// One file or folder as the server describes it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RemoteItem {

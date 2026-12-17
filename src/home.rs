@@ -182,7 +182,15 @@ pub async fn connect_library(home: &Home, req: ConnectRequest<'_>) -> Result<Con
         _ => {}
     }
     let drive = home.graph()?.resolve_library(req.address).await?;
-    let connection = cat.add_connection(&name, &drive.id, &drive.web_url, &folder, req.mode)?;
+    let connection = cat.add_connection(
+        &name,
+        &drive.id,
+        &drive.web_url,
+        &folder,
+        req.mode,
+        crate::site::Service::SharePoint,
+        crate::remote::HashKind::QuickXor,
+    )?;
     Ok(Connected {
         connection,
         drive,

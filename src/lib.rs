@@ -14,6 +14,7 @@ pub mod site;
 pub mod remote;
 pub mod auth;
 pub mod graph;
+pub mod hashing;
 pub mod synclink;
 pub mod sysinfo;
 pub mod takeover;

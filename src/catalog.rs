@@ -7,7 +7,8 @@
 //! * `local_items` describes this machine: which items are present on disk and what
 //!   they looked like when last synchronized.
 
-use crate::remote::{ItemKind, RemoteItem};
+use crate::remote::{HashKind, ItemKind, RemoteItem};
+use crate::site::Service;
 use anyhow::{Context, Result};
 use rusqlite::{params, OptionalExtension, Row};
 use std::path::{Path, PathBuf};
@@ -58,6 +59,10 @@ pub struct Connection {
     /// The catalog knows which items have permissions of their own: a full scan has
     /// completed since DriveCraft began asking. Until then a seed cannot be made safely.
     pub perms_known: bool,
+    /// Which service the library lives on.
+    pub service: Service,
+    /// The checksum this connection's files are compared with.
+    pub hash_kind: HashKind,
 }
 
 /// What this machine recorded about an item the last time it was synchronized.
@@ -185,6 +190,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // seconds), and whether that read saw the full lists, as an owner does.
     ("connections", "perms_read_at", "INTEGER"),
     ("connections", "perms_full", "INTEGER NOT NULL DEFAULT 0"),
+    // Which service the library is on, and the checksum it uses (D251). Catalogs made
+    // before ShareCraft existed are all Microsoft connections with QuickXorHash.
+    ("connections", "service", "TEXT NOT NULL DEFAULT 'microsoft'"),
+    ("connections", "hash_kind", "TEXT NOT NULL DEFAULT 'quickxor'"),
 ];
 
 /// A seed's restricted folder that this person was refused is asked about again
@@ -225,7 +234,7 @@ fn local_from_row(r: &Row) -> rusqlite::Result<LocalRow> {
     })
 }
 
-const CONN_COLS: &str = "id, name, drive_id, web_url, local_path, mode, delta_link, cursor, generation, resyncing, last_sync, perms_known";
+const CONN_COLS: &str = "id, name, drive_id, web_url, local_path, mode, delta_link, cursor, generation, resyncing, last_sync, perms_known, service, hash_kind";
 
 fn conn_from_row(r: &Row) -> rusqlite::Result<Connection> {
     Ok(Connection {
@@ -241,6 +250,8 @@ fn conn_from_row(r: &Row) -> rusqlite::Result<Connection> {
         resyncing: r.get::<_, i64>(9)? != 0,
         last_sync: r.get(10)?,
         perms_known: r.get::<_, i64>(11)? != 0,
+        service: Service::parse(&r.get::<_, String>(12)?).unwrap_or(Service::SharePoint),
+        hash_kind: HashKind::parse(&r.get::<_, String>(13)?).unwrap_or(HashKind::QuickXor),
     })
 }
 
@@ -287,15 +298,19 @@ impl Catalog {
         web_url: &str,
         local_path: &Path,
         mode: Mode,
+        service: Service,
+        hash_kind: HashKind,
     ) -> Result<Connection> {
         self.db.execute(
-            "INSERT INTO connections(name, drive_id, web_url, local_path, mode) VALUES(?,?,?,?,?)",
+            "INSERT INTO connections(name, drive_id, web_url, local_path, mode, service, hash_kind) VALUES(?,?,?,?,?,?,?)",
             params![
                 name,
                 drive_id,
                 web_url,
                 local_path.to_string_lossy(),
-                mode.as_str()
+                mode.as_str(),
+                service.as_str(),
+                hash_kind.as_str()
             ],
         )?;
         Ok(self.connection(name)?.expect("just inserted"))
@@ -1189,6 +1204,38 @@ mod tests {
     }
 
     #[test]
+    fn old_catalog_upgrades_to_microsoft_quickxor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.sqlite");
+        rusqlite::Connection::open(&path).unwrap().execute_batch(FIRST_SCHEMA).unwrap();
+
+        let cat = Catalog::open(&path).unwrap();
+        let conn = cat.connection("lib").unwrap().unwrap();
+        assert_eq!(conn.service, Service::SharePoint, "older connections are Microsoft ones");
+        assert_eq!(conn.hash_kind, HashKind::QuickXor, "and use QuickXorHash");
+        drop(cat);
+
+        // Opening it again keeps the same answers.
+        let cat = Catalog::open(&path).unwrap();
+        let conn = cat.connection("lib").unwrap().unwrap();
+        assert_eq!((conn.service, conn.hash_kind), (Service::SharePoint, HashKind::QuickXor));
+    }
+
+    #[test]
+    fn connection_keeps_its_service_and_checksum() {
+        let cat = Catalog::open_in_memory().unwrap();
+        let sc = cat
+            .add_connection("sc", "lib-1", "https://files.example/libraries/1", Path::new("/tmp/sc"), Mode::Sync, Service::ShareCraft, HashKind::Sha256)
+            .unwrap();
+        assert_eq!((sc.service, sc.hash_kind), (Service::ShareCraft, HashKind::Sha256));
+        let again = cat.connection_by_id(sc.id).unwrap();
+        assert_eq!((again.service, again.hash_kind), (Service::ShareCraft, HashKind::Sha256));
+        assert_eq!(Service::parse(Service::ShareCraft.as_str()), Some(Service::ShareCraft));
+        assert_eq!(Service::parse(Service::SharePoint.as_str()), Some(Service::SharePoint));
+        assert_eq!(Service::SharePoint.as_str(), "microsoft");
+    }
+
+    #[test]
     fn a_seed_leaves_out_what_has_permissions_of_its_own() {
         let (cat, conn) = setup();
         let mut hr = item("hr", Some("root"), "HR", ItemKind::Folder);
@@ -1236,7 +1283,7 @@ mod tests {
         drop(s);
 
         let other = cat
-            .add_connection("other", "drive1", "https://x/lib", Path::new("/tmp/other"), Mode::Archive)
+            .add_connection("other", "drive1", "https://x/lib", Path::new("/tmp/other"), Mode::Archive, crate::site::Service::SharePoint, crate::remote::HashKind::QuickXor)
             .unwrap();
         let got = cat.import_seed(&other, &seed).unwrap();
         assert_eq!((got.items, got.withheld), (3, 2));
@@ -1248,7 +1295,7 @@ mod tests {
     fn setup() -> (Catalog, Connection) {
         let cat = Catalog::open_in_memory().unwrap();
         let conn = cat
-            .add_connection("lib", "drive1", "https://x/lib", Path::new("/tmp/lib"), Mode::Archive)
+            .add_connection("lib", "drive1", "https://x/lib", Path::new("/tmp/lib"), Mode::Archive, crate::site::Service::SharePoint, crate::remote::HashKind::QuickXor)
             .unwrap();
         (cat, conn)
     }

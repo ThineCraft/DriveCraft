@@ -16,7 +16,7 @@ impl Rig {
     fn new(mode: Mode) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::open_in_memory().unwrap();
-        cat.add_connection("lib", "drive", "https://contoso.sharepoint.com/sites/Team/Docs", &dir.path().join("local"), mode)
+        cat.add_connection("lib", "drive", "https://contoso.sharepoint.com/sites/Team/Docs", &dir.path().join("local"), mode, drivecraft::site::Service::SharePoint, drivecraft::remote::HashKind::QuickXor)
             .unwrap();
         if mode == Mode::Ingest {
             std::fs::create_dir_all(dir.path().join("local")).unwrap();
