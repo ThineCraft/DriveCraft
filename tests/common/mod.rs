@@ -40,6 +40,10 @@ struct State {
     item_asks: u64,
     /// Removals are being recorded as lost access rather than as deletions.
     losing: bool,
+    /// Listing a folder fails.
+    fail_children_of: HashSet<String>,
+    /// Reading further pages of a full enumeration fails.
+    fail_scan: bool,
 }
 
 pub struct FakeRemote {
@@ -475,6 +479,18 @@ impl FakeRemote {
         st.losing = false;
     }
 
+    /// Listing this folder fails (or stops failing).
+    pub fn fail_children(&self, path: &str, fail: bool) {
+        let mut st = self.st.lock().unwrap();
+        let id = if path.is_empty() { "root".to_string() } else { st.resolve(path).expect("exists") };
+        if fail { st.fail_children_of.insert(id); } else { st.fail_children_of.remove(&id); }
+    }
+
+    /// Reading the second and later pages of a full enumeration fails.
+    pub fn fail_scan(&self, fail: bool) {
+        self.st.lock().unwrap().fail_scan = fail;
+    }
+
     pub fn expire_bookmarks(&self) {
         self.st.lock().unwrap().expire_bookmarks = true;
     }
@@ -489,6 +505,9 @@ impl Remote for FakeRemote {
                 (0usize, st.log.len())
             }
             Some(l) if l.starts_with("E:") => {
+                if st.fail_scan {
+                    return Err(RemoteError::Other("connection lost".into()));
+                }
                 let mut p = l[2..].split(':');
                 (p.next().unwrap().parse().unwrap(), p.next().unwrap().parse().unwrap())
             }
@@ -701,6 +720,9 @@ impl Remote for FakeRemote {
 
     async fn children(&self, _drive: &str, parent_id: &str) -> RemoteResult<Vec<RemoteItem>> {
         let st = self.st.lock().unwrap();
+        if st.fail_children_of.contains(parent_id) {
+            return Err(RemoteError::Other("connection lost".into()));
+        }
         if !st.items.contains_key(parent_id) || !st.visible(parent_id) {
             return Err(RemoteError::NotFound(parent_id.into()));
         }

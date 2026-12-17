@@ -1373,6 +1373,8 @@ impl<'a, R: Remote> Engine<'a, R> {
             return Ok(());
         }
         if st.size != l.size || st.mtime_ns != l.mtime_ns {
+            // The block on sending it is written now, not with the run's problems.
+            self.cat.keep_lost(self.id(), &l.rel_path)?;
             self.problem(Kind::NoAccess, &l.rel_path, Some(l.rel_path.clone()), LOST_ACCESS);
             self.warn(format!(
                 "access to {} was lost but it has been changed here; it was kept and is no longer synchronized",
@@ -1660,14 +1662,14 @@ impl<'a, R: Remote> Engine<'a, R> {
 
         // Where access was lost, what was kept stays here: neither it nor the folders
         // around it are sent as new.
-        let lost: Vec<String> = self
-            .cat
-            .problems(self.id())?
-            .into_iter()
-            .filter(|p| p.kind == Kind::NoAccess)
-            .map(|p| p.path)
-            .chain(self.report.problems.iter().filter(|p| p.kind == Kind::NoAccess).map(|p| p.path.clone()))
-            .collect();
+        let mut lost: Vec<String> = Vec::new();
+        for rel in self.cat.kept_lost(self.id())? {
+            if std::fs::symlink_metadata(self.abs(&rel)).is_ok() {
+                lost.push(rel);
+            } else if !self.opts.dry_run {
+                self.cat.forget_kept_lost(self.id(), &rel)?;
+            }
+        }
         if !lost.is_empty() {
             let kept_here = |rel: &str| lost.iter().any(|p| p == rel || p.starts_with(&format!("{rel}/")));
             new_dirs.retain(|rel| !kept_here(rel));

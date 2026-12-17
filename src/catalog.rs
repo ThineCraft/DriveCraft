@@ -159,6 +159,13 @@ CREATE TABLE IF NOT EXISTS problems(
   last_seen INTEGER NOT NULL,
   PRIMARY KEY(conn_id, kind, path)
 ) WITHOUT ROWID;
+-- Paths of files kept here after access to them was lost. Nothing at such a path is
+-- ever sent to the library; the mark goes when the file is gone from the path.
+CREATE TABLE IF NOT EXISTS kept_lost(
+  conn_id INTEGER NOT NULL,
+  rel_path TEXT NOT NULL,
+  PRIMARY KEY(conn_id, rel_path)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS withheld(
   conn_id INTEGER NOT NULL,
   id TEXT NOT NULL,
@@ -391,6 +398,7 @@ impl Catalog {
         tx.execute("DELETE FROM problems WHERE conn_id = ?", [id])?;
         tx.execute("DELETE FROM checkouts WHERE conn_id = ?", [id])?;
         tx.execute("DELETE FROM withheld WHERE conn_id = ?", [id])?;
+        tx.execute("DELETE FROM kept_lost WHERE conn_id = ?", [id])?;
         tx.execute("DELETE FROM permissions WHERE conn_id = ?", [id])?;
         tx.execute("DELETE FROM perm_items WHERE conn_id = ?", [id])?;
         tx.execute("DELETE FROM connections WHERE id = ?", [id])?;
@@ -403,6 +411,26 @@ impl Catalog {
             "UPDATE connections SET mode = ? WHERE id = ?",
             params![mode.as_str(), id],
         )?;
+        Ok(())
+    }
+
+    /// A file was kept here after access to it was lost: never send it.
+    pub fn keep_lost(&self, conn_id: i64, rel_path: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT OR IGNORE INTO kept_lost(conn_id, rel_path) VALUES(?, ?)",
+            params![conn_id, rel_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn kept_lost(&self, conn_id: i64) -> Result<Vec<String>> {
+        let mut st = self.db.prepare("SELECT rel_path FROM kept_lost WHERE conn_id = ?")?;
+        let rows = st.query_map([conn_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn forget_kept_lost(&self, conn_id: i64, rel_path: &str) -> Result<()> {
+        self.db.execute("DELETE FROM kept_lost WHERE conn_id = ? AND rel_path = ?", params![conn_id, rel_path])?;
         Ok(())
     }
 
