@@ -232,7 +232,40 @@ impl std::fmt::Display for NotSignedIn {
 
 impl std::error::Error for NotSignedIn {}
 
+/// A ShareCraft server refused this computer's key during a run: the computer was
+/// removed in ShareCraft, or its sign-in expired. The command line says how to sign in
+/// again; the desktop app builds its own text from `server`.
+#[derive(Debug)]
+pub struct SignedOut {
+    pub server: String,
+}
 
+impl SignedOut {
+    fn host(&self) -> &str {
+        self.server.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/')
+    }
+
+    /// The wording for the desktop app.
+    pub fn app_text(&self) -> String {
+        format!(
+            "Signed out of {}: this computer was removed in ShareCraft or its sign-in expired. \
+             Use the account menu, Sign in to another service.",
+            self.host()
+        )
+    }
+}
+
+impl std::fmt::Display for SignedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Signed out of {0}: this computer was removed in ShareCraft or its sign-in expired. Run: drivecraft login {0}",
+            self.server.trim_end_matches('/')
+        )
+    }
+}
+
+impl std::error::Error for SignedOut {}
 
 /// What is said when a Microsoft-only feature is asked of a ShareCraft library.
 pub const NOT_FOR_SHARECRAFT: &str = "Not available for ShareCraft libraries yet.";

@@ -405,7 +405,10 @@ async fn key_removed_mid_run_stops_cleanly() {
     fake.revoke_key_on_content();
     let err = rig.run().await.expect_err("signed out");
     let said = format!("{err:#}");
-    assert!(said.contains("signed out"), "{said}");
+    assert!(said.starts_with("Signed out of http"), "{said}");
+    assert!(said.contains("Run: drivecraft login http"), "names the command: {said}");
+    assert_eq!(said.matches("signed out").count() + said.matches("Signed out").count(), 1, "said once: {said}");
+    assert!(!said.contains("reading changes"), "{said}");
 
     // Nothing local was deleted or half-changed.
     assert_eq!(rig.read("a.txt").as_deref(), Some("alpha"));
@@ -416,7 +419,9 @@ async fn key_removed_mid_run_stops_cleanly() {
 
     // And with the key refused from the start, the run stops at the first read.
     let err = rig.run().await.expect_err("signed out");
-    assert!(format!("{err:#}").contains("signed out"));
+    let said = format!("{err:#}");
+    assert!(said.starts_with("Signed out of http") && said.contains("Run: drivecraft login http"), "{said}");
+    assert!(!said.contains("reading changes"), "{said}");
     assert_eq!(rig.read("b.txt").as_deref(), Some("bravo"));
 }
 

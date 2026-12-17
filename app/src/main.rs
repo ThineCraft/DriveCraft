@@ -932,10 +932,13 @@ async fn check_library(address: String) -> Result<LibraryView, String> {
 /// A "not signed in" failure in the words of the app (the core's own text names a
 /// command line command); any other failure is left as it is.
 fn app_signin_error(e: anyhow::Error) -> anyhow::Error {
-    match e.downcast_ref::<home::NotSignedIn>() {
-        Some(n) => anyhow!(n.app_text()),
-        None => e,
+    if let Some(n) = e.downcast_ref::<home::NotSignedIn>() {
+        return anyhow!(n.app_text());
     }
+    if let Some(n) = e.downcast_ref::<home::SignedOut>() {
+        return anyhow!(n.app_text());
+    }
+    e
 }
 
 /// The libraries a ShareCraft server lets this person open, for the picker.
@@ -1362,6 +1365,7 @@ async fn run_sync(app: AppHandle, name: String, opts: Options) -> Finished {
         let report = match outcome {
             Ok(r) => r,
             Err(e) => {
+                let e = app_signin_error(e);
                 log.line(&format!("stopped: {e:#}"));
                 return Err(e);
             }

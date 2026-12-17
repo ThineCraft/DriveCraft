@@ -450,7 +450,7 @@ impl<'a, R: Remote> Engine<'a, R> {
     /// be refused too, and nothing may be judged from what could not be read.
     fn stop_if_signed_out(&self, e: &RemoteError) -> Result<()> {
         if self.conn.service == Service::ShareCraft && matches!(e, RemoteError::Unauthorized(_)) {
-            bail!("the run stopped: {e}");
+            return Err(crate::home::SignedOut { server: self.conn.web_url.clone() }.into());
         }
         Ok(())
     }
@@ -464,7 +464,16 @@ impl<'a, R: Remote> Engine<'a, R> {
     }
 
     pub async fn run(mut self) -> Result<Report> {
-        let outcome = self.work().await;
+        let mut outcome = self.work().await;
+        // A refused key anywhere in the run, however far down it was met, is one plain
+        // sentence that says how to sign in again.
+        if let Err(e) = &outcome {
+            if self.conn.service == Service::ShareCraft
+                && e.chain().any(|c| matches!(c.downcast_ref::<RemoteError>(), Some(RemoteError::Unauthorized(_))))
+            {
+                outcome = Err(crate::home::SignedOut { server: self.conn.web_url.clone() }.into());
+            }
+        }
         if !self.opts.dry_run {
             // A server that groups the writes of one run is told the run is over.
             if let Err(e) = self.remote.end_run().await {
