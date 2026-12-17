@@ -14,7 +14,7 @@
     <header>
       <p>ThineCraft project guide</p>
       <h1>DriveCraft: getting started</h1>
-      <p><strong>Status:</strong> Early prototype. The core passes its automated tests against a stand-in server, and the command line and the desktop app have each had a manual trial against a small SharePoint Online test library (two-way sync between two folders, including a conflict). It has not been tried on a large or heavily used library. Treat first runs as a trial and follow the order below. ShareCraft libraries can also be connected; that part is built and tested against a stand-in server only (see <a href="#sharecraft">ShareCraft libraries</a>).</p>
+      <p><strong>Status:</strong> Early prototype. The core passes its automated tests against a stand-in server, and the command line and the desktop app have each had a manual trial against a small SharePoint Online test library (two-way sync between two folders, including a conflict). It has not been tried on a large or heavily used library. Treat first runs as a trial and follow the order below. ShareCraft libraries can also be connected; the command line has had a trial against a real local ShareCraft server (see <a href="#sharecraft">ShareCraft libraries</a> for what was and was not tried).</p>
       <p><a href="scope.html">Project scope</a></p>
     </header>
 
@@ -208,12 +208,20 @@ drivecraft sync NAME --dry-run</code></pre>
       <h3>What works</h3>
       <ul class="banded">
         <li>Signs in through the browser; the device key stays on this computer.</li>
-        <li>Syncs every library kind ShareCraft has. The source keys stay on the server.</li>
+        <li>Libraries go through ShareCraft's server, which keeps any source keys; DriveCraft never holds them. File-share and S3 libraries have not yet been tried by hand.</li>
         <li>Read-only libraries are only downloaded. On-demand libraries ask first.</li>
-        <li>Live editing holds uploads until the session saves.</li>
+        <li>A change is held while ShareCraft reports the file being edited, and sent once it is not.</li>
         <li>Lost access keeps changed local files and lists them under Problems.</li>
         <li>A library that disappears from ShareCraft keeps its local files.</li>
         <li>The server is checked once a minute.</li>
+      </ul>
+      <h3>What has been tried</h3>
+      <p>On 17 December 2026 the command line was tried against a real local ShareCraft server with an ordinary ShareCraft library, from two DriveCraft copies.</p>
+      <ul class="banded">
+        <li>Worked: sign-in through the Allow page, uploads, downloads, and edits both ways.</li>
+        <li>Worked: a conflict (both versions kept, the PC's as "(local copy)"), and rename and delete both ways.</li>
+        <li>Worked: Remove computer in ShareCraft. The next run stopped with "signed out" and deleted nothing.</li>
+        <li>Not yet tried by hand: file-share and S3 libraries, live editing in GridCraft, and the desktop app.</li>
       </ul>
       <p>Not available for ShareCraft libraries yet: check-out, the recycle bin, seeds, the metadata panel, the permissions view and Sync takeover. Empty (zero-byte) files cannot be uploaded to ShareCraft yet. Signing out here does not remove the computer from ShareCraft; remove it on the Computers page there.</p>
     </section>
