@@ -1857,13 +1857,6 @@ impl<'a, R: Remote> Engine<'a, R> {
                 }
                 continue;
             }
-            // Being edited live: the session may still save, so nothing is sent now.
-            // It is looked at again each run, and goes once the editing has ended.
-            if self.cat.remote_get(self.id(), &l.id)?.is_some_and(|r| r.live) {
-                self.note(format!("hold {} (being edited in ShareCraft)", l.rel_path));
-                self.problem(Kind::BeingEdited, &l.rel_path, None, BEING_EDITED);
-                continue;
-            }
             self.note(format!("upload {} ({} bytes, changed here)", l.rel_path, st.size));
             if self.opts.dry_run {
                 self.report.uploaded += 1;

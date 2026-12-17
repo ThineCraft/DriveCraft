@@ -454,9 +454,14 @@ impl FakeRemote {
         id
     }
 
-    /// The item is being edited live (or no longer is); the feed says so.
+    /// The item is being edited live (or no longer is). Like the real server, the feed
+    /// reports a session starting but never one ending.
     pub fn set_live(&self, path: &str, live: bool) {
-        self.mention(path, |i| i.live = live);
+        if live {
+            self.mention(path, |i| i.live = true);
+        } else {
+            self.set_live_silently(path, false);
+        }
     }
 
     /// The same, without telling the feed: only an upload finds out.

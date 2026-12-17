@@ -790,7 +790,10 @@ impl FakeShareCraft {
         self.with(|st| {
             let id = st.resolve(path).expect("item");
             st.nodes.get_mut(&id).unwrap().live = live;
-            st.touch(&id, Kind::Plain);
+            // Like the real server: a session starting is in the feed, one ending is not.
+            if live {
+                st.touch(&id, Kind::Plain);
+            }
         })
     }
 

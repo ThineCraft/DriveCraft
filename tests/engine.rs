@@ -740,12 +740,12 @@ async fn held_upload_waits_and_is_sent_after_live_ends() {
         assert_eq!(r.uploaded, 0);
         assert_eq!(r.conflicts, 0);
         assert_eq!(r.failed, 0, "{:?}", r.warnings);
-        assert_eq!(rig.remote.writes(), 0, "not even tried");
         assert_eq!(rig.remote.read("a.txt").unwrap(), b"v1");
         assert_eq!(names(&rig.local()), vec!["a.txt"], "no conflict copy");
         assert_eq!(problems_of(&rig), vec![(Kind::BeingEdited, "a.txt".to_string(), HELD.to_string())]);
     }
 
+    // The session ends. The change feed never says so; the next run's upload finds out.
     rig.remote.set_live("a.txt", false);
     let r = rig.run().await;
     assert_eq!(r.uploaded, 1);
@@ -784,8 +784,9 @@ async fn held_upload_then_newer_version_keeps_both() {
     rig.run().await;
     assert_eq!(rig.remote.read("a.txt").unwrap(), b"v1");
 
-    // The live session saves while the change is still held.
+    // The live session saves, then ends (the feed shows the save, not the end).
     rig.remote.put("a.txt", b"v3 from the live session");
+    rig.remote.set_live("a.txt", false);
     let r = rig.run().await;
     assert_eq!(r.failed, 0, "{:?}", r.warnings);
     assert_eq!(
@@ -797,6 +798,47 @@ async fn held_upload_then_newer_version_keeps_both() {
     assert_eq!(rig.read("a (local copy).txt").as_deref(), Some("v2 from the PC"), "the PC's version is kept");
     assert_eq!(rig.remote.read("a (local copy).txt").unwrap(), b"v2 from the PC", "and sent as its own file");
     assert!(r.conflicts >= 1);
+}
+
+#[tokio::test]
+async fn held_upload_retried_when_live_end_not_reported() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    rig.remote.put("a.txt", b"v1");
+    rig.remote.put("b.txt", b"b1");
+    rig.run().await;
+    rig.remote.set_live("a.txt", true);
+    rig.run().await;
+    rig.write("a.txt", "v2 from the PC");
+    assert_eq!(rig.run().await.uploaded, 0);
+
+    // The session ends, which the feed never reports. Unrelated changes keep arriving.
+    rig.remote.set_live("a.txt", false);
+    rig.remote.put("b.txt", b"b2");
+    let r = rig.run().await;
+    assert_eq!((r.uploaded, r.conflicts, r.failed), (1, 0, 0), "{:?}", r.warnings);
+    assert_eq!(rig.remote.read("a.txt").unwrap(), b"v2 from the PC");
+    assert_eq!(rig.read("b.txt").as_deref(), Some("b2"));
+    assert_eq!(problems_of(&rig), vec![]);
+}
+
+#[tokio::test]
+async fn held_upload_never_overwrites_a_version_the_feed_did_not_show() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    rig.remote.put("a.txt", b"v1");
+    rig.run().await;
+    rig.remote.set_live("a.txt", true);
+    rig.run().await;
+    rig.write("a.txt", "v2 from the PC");
+    rig.run().await;
+
+    // The session saves and ends, and nothing in the feed shows either: the upload goes
+    // out with the old version tag and the server refuses it.
+    rig.remote.put_silently("a.txt", b"v3 from the live session");
+    rig.remote.set_live("a.txt", false);
+    let r = rig.run().await;
+    assert_eq!(rig.remote.read("a.txt").unwrap(), b"v3 from the live session");
+    assert!(r.conflicts >= 1, "{:?}", r.warnings);
+    assert_eq!(r.uploaded, 0);
 }
 
 #[tokio::test]
