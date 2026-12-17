@@ -90,13 +90,25 @@ const PROBLEM_KINDS = {
   read_only: ["Changes in a read-only library", "Nothing is sent to a read-only library. Your changes are kept here until you move or undo them."],
 };
 
-// The host of a ShareCraft server's address, for naming it in the interface.
 // A server's address with scheme, host and port made comparable ("contoso.sharecraft.io"
 // and "https://contoso.sharecraft.io/" are the same server).
 function serverKey(text) {
   const t = String(text).trim();
   try { return new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(t) ? t : `https://${t}`).origin.toLowerCase(); } catch (e) { return t.toLowerCase(); }
 }
+// A read-only ShareCraft library only ever receives, whatever mode it is in: it is shown
+// and worded as a download, never as two-way.
+function readOnlyShare(c) { return c.service === "sharecraft" && !!c.read_only; }
+function shownMode(c) {
+  if (!readOnlyShare(c)) return MODES[c.mode];
+  const a = MODES.archive;
+  return Object.assign({}, MODES[c.mode], {
+    summary: "Download only (read-only library)",
+    help: "This library is read-only. Changes in the library come here; changes made here are kept and never sent.",
+    localNote: a.localNote, arrow: a.arrow, run: a.run, icon: a.icon, empty1: a.empty1, empty2: a.empty2, protect: a.protect,
+  });
+}
+// The host of a ShareCraft server's address, for naming it in the interface.
 function serverHost(url) {
   try { return new URL(url).hostname; } catch (e) { return String(url).replace(/^https?:\/\//, "").replace(/\/+$/, ""); }
 }
@@ -398,7 +410,7 @@ function renderList() {
         {
           class: "conn-item",
           "aria-current": String(c.name === selected),
-          title: `${c.name} \u00b7 ${c.service === "sharecraft" ? "ShareCraft \u00b7 " : ""}${MODES[c.mode].summary}${state_ ? ` \u00b7 ${state_}` : ""}`,
+          title: `${c.name} \u00b7 ${c.service === "sharecraft" ? "ShareCraft \u00b7 " : ""}${shownMode(c).summary}${state_ ? ` \u00b7 ${state_}` : ""}`,
           onclick: () => pick(c.name),
         },
         el("span", { class: `dot ${dotClass(c)}`, "aria-hidden": "true" }),
@@ -433,15 +445,7 @@ function renderDetail() {
   // A ShareCraft connection keeps its server's address; the library is named by the connection.
   const sharecraft = c.service === "sharecraft";
   // A read-only ShareCraft library only ever receives: say so, not "two-way".
-  const mode = sharecraft && c.read_only
-    ? Object.assign({}, MODES[c.mode], {
-        summary: "Download only (read-only library)",
-        help: "This library is read-only. Changes in the library come here; changes made here are kept and never sent.",
-        localNote: MODES.archive.localNote,
-        arrow: MODES.archive.arrow,
-        protect: "Library protected",
-      })
-    : MODES[c.mode];
+  const mode = shownMode(c);
   const lib = sharecraft ? { host: serverHost(c.library_url), name: serverHost(c.library_url) } : libraryParts(c.library_url);
   // What only Microsoft 365 has stays out of sight for a ShareCraft library (D266).
   for (const id of ["details-open", "bin-open", "perms-open", "seed-box"]) $(id).hidden = sharecraft;
@@ -480,6 +484,8 @@ function renderDetail() {
   for (const b of $("mode-seg").children) {
     b.setAttribute("aria-checked", String(b.dataset.mode === c.mode));
     b.disabled = busy;
+    // A read-only library cannot be switched to two-way.
+    if (b.dataset.mode === "sync") b.hidden = readOnlyShare(c);
   }
   $("mode-help").textContent = mode.help;
   $("explorer-box").hidden = fixed || !state.is_windows;
@@ -1012,7 +1018,7 @@ $("conn-disconnect").addEventListener("click", async () => {
 for (const b of $("mode-seg").children) {
   b.addEventListener("click", async () => {
     const c = current();
-    if (!c || b.dataset.mode === c.mode) return;
+    if (!c || b.dataset.mode === c.mode || (b.dataset.mode === "sync" && readOnlyShare(c))) return;
     closePops();
     if (b.dataset.mode === "sync") {
       const ok = await confirmBox(
@@ -2039,7 +2045,17 @@ let addAsked = 0;
 let addTimer = null;
 
 function signedInTo(typed) {
-  return (state.sharecraft || []).some((s) => serverKey(s.server) === serverKey(typed));
+  const t = String(typed).trim();
+  const key = serverKey(t);
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(t)) return (state.sharecraft || []).some((s) => serverKey(s.server) === key);
+  // No scheme typed: the server may have been signed in to over plain http. Match the
+  // host, and the port if one was typed (the same rule as Home::resolve_sharecraft).
+  let u;
+  try { u = new URL(`https://${t}`); } catch (e) { return false; }
+  return (state.sharecraft || []).some((s) => {
+    const su = new URL(s.server);
+    return su.hostname === u.hostname && (!u.port || (su.port || (su.protocol === "https:" ? "443" : "80")) === u.port);
+  });
 }
 
 // Says what the address is as it is typed, and for ShareCraft offers the next step.

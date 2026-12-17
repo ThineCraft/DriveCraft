@@ -206,6 +206,32 @@ pub async fn connect_library(home: &Home, req: ConnectRequest<'_>) -> Result<Con
     })
 }
 
+/// There is no saved sign-in for a ShareCraft server. The command line says how to sign
+/// in on the command line; the desktop app builds its own text from `server`.
+#[derive(Debug)]
+pub struct NotSignedIn {
+    pub server: String,
+}
+
+impl NotSignedIn {
+    fn host(&self) -> &str {
+        self.server.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/')
+    }
+
+    /// The wording for the desktop app.
+    pub fn app_text(&self) -> String {
+        format!("Not signed in to {}. Use the account menu, Sign in to another service.", self.host())
+    }
+}
+
+impl std::fmt::Display for NotSignedIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Not signed in to {0}. Run: drivecraft login {0}", self.server)
+    }
+}
+
+impl std::error::Error for NotSignedIn {}
+
 /// What is said when a Microsoft-only feature is asked of a ShareCraft library.
 pub const NOT_FOR_SHARECRAFT: &str = "Not available for ShareCraft libraries yet.";
 
@@ -230,7 +256,28 @@ impl Home {
         crate::sharecraft_auth::load(&self.sharecraft_store())?
             .into_iter()
             .find(|s| s.server.as_str().trim_end_matches('/') == server)
-            .ok_or_else(|| anyhow!("Not signed in to {server}. Run: drivecraft login {server}"))
+            .ok_or_else(|| NotSignedIn { server: server.to_string() }.into())
+    }
+
+    /// The server a person typed, as it is stored. With a scheme typed, exactly that.
+    /// Without one, a server this computer is signed in to that has the same host (and
+    /// the same port, if one was typed), https first; otherwise `https://` as typed.
+    pub fn resolve_sharecraft(&self, typed: &str) -> Result<url::Url> {
+        let asked = crate::site::sharecraft_server(typed)?;
+        if typed.contains("://") {
+            return Ok(asked);
+        }
+        let signed = crate::sharecraft_auth::load(&self.sharecraft_store()).unwrap_or_default();
+        let mut found: Vec<url::Url> = signed
+            .into_iter()
+            .map(|s| s.server)
+            .filter(|s| {
+                s.host_str() == asked.host_str()
+                    && (asked.port().is_none() || s.port_or_known_default() == asked.port_or_known_default())
+            })
+            .collect();
+        found.sort_by_key(|s| s.scheme() != "https");
+        Ok(found.into_iter().next().unwrap_or(asked))
     }
 
     /// A ShareCraft connection's server, with this computer's key for it.
@@ -428,4 +475,51 @@ pub fn locate_file(home: &Home, file: &Path) -> Result<(Connection, String, Stri
         }
     }
     bail!("{} is not inside a connected folder", file.display())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signed(server: &str) -> crate::sharecraft_auth::ShareCraftSignIn {
+        crate::sharecraft_auth::ShareCraftSignIn {
+            server: url::Url::parse(server).unwrap(),
+            key: "k".into(),
+            key_id: "id".into(),
+            person: crate::remote::Identity { user_id: "u".into(), name: "Alex".into(), groups: None },
+        }
+    }
+
+    #[test]
+    fn not_signed_in_texts_are_pinned() {
+        let e = NotSignedIn { server: "http://192.168.1.5:8080".into() };
+        assert_eq!(e.to_string(), "Not signed in to http://192.168.1.5:8080. Run: drivecraft login http://192.168.1.5:8080");
+        assert_eq!(e.app_text(), "Not signed in to 192.168.1.5:8080. Use the account menu, Sign in to another service.");
+    }
+
+    #[test]
+    fn missing_sign_in_is_a_not_signed_in_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home { dir: dir.path().to_path_buf() };
+        let err = home.sharecraft_signin("https://x.example/").unwrap_err();
+        assert_eq!(err.downcast_ref::<NotSignedIn>().unwrap().server, "https://x.example");
+    }
+
+    #[test]
+    fn typed_without_scheme_finds_the_stored_http_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home { dir: dir.path().to_path_buf() };
+        crate::sharecraft_auth::save(&home.sharecraft_store(), &signed("http://192.168.1.5:8080")).unwrap();
+        crate::sharecraft_auth::save(&home.sharecraft_store(), &signed("https://corp.example")).unwrap();
+        let r = |t: &str| home.resolve_sharecraft(t).unwrap().to_string();
+        assert_eq!(r("192.168.1.5:8080"), "http://192.168.1.5:8080/");
+        // A typed scheme is respected, stored or not.
+        assert_eq!(r("https://192.168.1.5:8080"), "https://192.168.1.5:8080/");
+        assert_eq!(r("corp.example"), "https://corp.example/");
+        // Nothing stored: https, as before.
+        assert_eq!(r("other.example"), "https://other.example/");
+        // A different port is a different server.
+        assert_eq!(r("192.168.1.5:9000"), "https://192.168.1.5:9000/");
+    }
 }

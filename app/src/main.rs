@@ -929,16 +929,12 @@ async fn check_library(address: String) -> Result<LibraryView, String> {
     .await
 }
 
-/// The core's "not signed in" text names a command line command; in the app the person
-/// signs in from the account menu.
-fn app_signin_text(said: &str) -> String {
-    match said.strip_prefix("Not signed in to ") {
-        Some(rest) => {
-            let server = rest.split(". Run:").next().unwrap_or(rest);
-            let host = server.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/');
-            format!("Not signed in to {host}. Use the account menu, Sign in to another service.")
-        }
-        None => said.to_string(),
+/// A "not signed in" failure in the words of the app (the core's own text names a
+/// command line command); any other failure is left as it is.
+fn app_signin_error(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref::<home::NotSignedIn>() {
+        Some(n) => anyhow!(n.app_text()),
+        None => e,
     }
 }
 
@@ -947,8 +943,8 @@ fn app_signin_text(said: &str) -> String {
 async fn sharecraft_libraries(server: String) -> Result<Vec<drivecraft::sharecraft::LibraryInfo>, String> {
     local(move || async move {
         let home = Home::locate()?;
-        let server = drivecraft::site::sharecraft_server(&server)?;
-        let key = home.sharecraft_signin(server.as_str()).map_err(|e| anyhow!(app_signin_text(&format!("{e:#}"))))?.key;
+        let server = home.resolve_sharecraft(&server)?;
+        let key = home.sharecraft_signin(server.as_str()).map_err(app_signin_error)?.key;
         let remote = drivecraft::sharecraft::ShareCraftRemote::new(server.clone(), key);
         remote
             .libraries()
@@ -964,7 +960,7 @@ async fn sharecraft_libraries(server: String) -> Result<Vec<drivecraft::sharecra
 async fn sharecraft_sign_out(server: String) -> Result<(), String> {
     local(move || async move {
         let home = Home::locate()?;
-        let server = drivecraft::site::sharecraft_server(&server)?;
+        let server = home.resolve_sharecraft(&server)?;
         drivecraft::sharecraft_auth::forget(&home.sharecraft_store(), &server)
     })
     .await
@@ -990,7 +986,7 @@ async fn connect(
         }
         if drivecraft::site::read(&address).is_ok_and(|a| a.service == Service::ShareCraft) {
             let library = library.ok_or_else(|| anyhow!("choose a library from the list"))?;
-            let server = drivecraft::site::sharecraft_server(&address)?;
+            let server = home.resolve_sharecraft(&address)?;
             let folder = std::path::Path::new(folder.trim());
             let done = home::connect_sharecraft(
                 &home,
@@ -1341,7 +1337,7 @@ async fn run_sync(app: AppHandle, name: String, opts: Options) -> Finished {
                 AnyRemote::Graph(graph)
             }
             None => AnyRemote::ShareCraft(
-                home.sharecraft_remote(&conn).map_err(|e| anyhow!(app_signin_text(&format!("{e:#}"))))?,
+                home.sharecraft_remote(&conn).map_err(app_signin_error)?,
             ),
         };
         let tell = {
