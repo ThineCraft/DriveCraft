@@ -39,10 +39,19 @@ pub enum Kind {
     Kept,
     /// A path longer than some programs on this computer can open. A notice only.
     LongPath,
+    /// Access to the file was lost: the unchanged copy here was removed, the changed
+    /// one was kept and is no longer synchronized.
+    NoAccess,
+    /// Being edited live in ShareCraft; the local change waits until the editing ends.
+    BeingEdited,
+    /// The library cannot hand the file over at the moment; any copy here is kept.
+    Unavailable,
+    /// A change made here in a read-only library; it is kept and was not sent.
+    ReadOnly,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 8] = [
+    pub const ALL: [Kind; 12] = [
         Kind::Stopped,
         Kind::Failed,
         Kind::Conflict,
@@ -51,6 +60,10 @@ impl Kind {
         Kind::Held,
         Kind::Kept,
         Kind::LongPath,
+        Kind::NoAccess,
+        Kind::BeingEdited,
+        Kind::Unavailable,
+        Kind::ReadOnly,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -63,6 +76,10 @@ impl Kind {
             Kind::Held => "held",
             Kind::Kept => "kept",
             Kind::LongPath => "long_path",
+            Kind::NoAccess => "no_access",
+            Kind::BeingEdited => "being_edited",
+            Kind::Unavailable => "unavailable",
+            Kind::ReadOnly => "read_only",
         }
     }
 
@@ -72,7 +89,7 @@ impl Kind {
 
     /// Happens once and stays until dismissed, rather than being met again each run.
     pub fn lasting(self) -> bool {
-        matches!(self, Kind::CopyKept | Kind::Kept | Kind::LongPath)
+        matches!(self, Kind::CopyKept | Kind::Kept | Kind::LongPath | Kind::NoAccess)
     }
 
     pub fn level(self) -> Level {
@@ -94,6 +111,10 @@ impl Kind {
             Kind::Held => "Deletions waiting for confirmation",
             Kind::Kept => "Deleted in the library, kept here",
             Kind::LongPath => "Long paths",
+            Kind::NoAccess => "Access to the file was lost",
+            Kind::BeingEdited => "Being edited in ShareCraft",
+            Kind::Unavailable => "Not available in the library",
+            Kind::ReadOnly => "Changes in a read-only library",
         }
     }
 }
@@ -324,7 +345,7 @@ mod tests {
     fn a_later_run_replaces_recurring_problems_and_keeps_lasting_ones() {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::open_in_memory().unwrap();
-        let conn = cat.add_connection("lib", "d", "https://x/lib", dir.path(), Mode::Sync).unwrap();
+        let conn = cat.add_connection("lib", "d", "https://x/lib", dir.path(), Mode::Sync, crate::site::Service::SharePoint, crate::remote::HashKind::QuickXor).unwrap();
         std::fs::write(dir.path().join("a (local copy).txt"), "mine").unwrap();
 
         cat.record_run(
@@ -362,7 +383,7 @@ mod tests {
     fn only_lasting_problems_can_be_dismissed() {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::open_in_memory().unwrap();
-        let conn = cat.add_connection("lib", "d", "https://x/lib", dir.path(), Mode::Sync).unwrap();
+        let conn = cat.add_connection("lib", "d", "https://x/lib", dir.path(), Mode::Sync, crate::site::Service::SharePoint, crate::remote::HashKind::QuickXor).unwrap();
         std::fs::write(dir.path().join("long.txt"), "x").unwrap();
         cat.record_run(
             &conn,

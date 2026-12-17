@@ -15,6 +15,24 @@ pub enum Service {
     ShareCraft,
 }
 
+impl Service {
+    /// The name kept in the catalog. Microsoft's name is `microsoft`, the value every
+    /// connection made before ShareCraft existed was given.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Service::SharePoint => "microsoft",
+            Service::ShareCraft => "sharecraft",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "microsoft" => Some(Service::SharePoint),
+            "sharecraft" => Some(Service::ShareCraft),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct Address {
     /// The host name alone, in lower case: `contoso.sharepoint.com`.
@@ -58,6 +76,20 @@ pub fn read(input: &str) -> Result<Address> {
         );
     }
     Ok(Address { host, service: Service::ShareCraft })
+}
+
+/// The address typed for a ShareCraft server, as a web address. `https` unless the
+/// person typed `http://` (for a server on their own network).
+pub fn sharecraft_server(typed: &str) -> Result<url::Url> {
+    let t = typed.trim();
+    if read(t)?.service != Service::ShareCraft {
+        bail!("{t} is a Microsoft 365 address. Run: drivecraft login");
+    }
+    let full = if t.contains("://") { t.to_string() } else { format!("https://{t}") };
+    let mut u = url::Url::parse(&full)?;
+    u.set_query(None);
+    u.set_fragment(None);
+    Ok(u)
 }
 
 /// The organization's name in its SharePoint address: `contoso` for

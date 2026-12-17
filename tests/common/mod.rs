@@ -1,6 +1,8 @@
 //! An in-memory file server for testing the engine without Microsoft 365.
 #![allow(dead_code)]
 
+pub mod sharecraft_standin;
+
 use drivecraft::quickxor::hash_bytes;
 use drivecraft::remote::*;
 use std::collections::{HashMap, HashSet};
@@ -38,6 +40,12 @@ struct State {
     perms_hidden: HashSet<String>,
     /// How many single items have been asked about.
     item_asks: u64,
+    /// Removals are being recorded as lost access rather than as deletions.
+    losing: bool,
+    /// Listing a folder fails.
+    fail_children_of: HashSet<String>,
+    /// Reading further pages of a full enumeration fails.
+    fail_scan: bool,
 }
 
 pub struct FakeRemote {
@@ -104,6 +112,10 @@ impl State {
             is_root: false,
             deleted: false,
             own_permissions: false,
+            relist: false,
+            live: false,
+            unavailable: None,
+            no_access: false,
         };
         self.items.insert(id.clone(), Entry { item, content });
         self.record(&id);
@@ -147,6 +159,7 @@ impl State {
             if log {
                 let mut gone = e.item;
                 gone.deleted = true;
+                gone.no_access = self.losing;
                 self.log.push(gone);
             }
         }
@@ -239,6 +252,10 @@ impl FakeRemote {
                     is_root: true,
                     deleted: false,
                     own_permissions: false,
+                    relist: false,
+                    live: false,
+                    unavailable: None,
+                    no_access: false,
                 },
                 content: vec![],
             },
@@ -412,6 +429,75 @@ impl FakeRemote {
         }
     }
 
+    /// Put an item (a file or folder, or the root as "") back in the change feed.
+    fn mention(&self, path: &str, change: impl FnOnce(&mut RemoteItem)) {
+        let mut st = self.st.lock().unwrap();
+        let id = if path.is_empty() { "root".to_string() } else { st.resolve(path).expect("exists") };
+        change(&mut st.items.get_mut(&id).unwrap().item);
+        st.record(&id);
+    }
+
+    /// The server asks for a folder (or the root, "") to be listed again with its children.
+    pub fn relist(&self, path: &str) {
+        let id = if path.is_empty() { "root".to_string() } else { self.id_of(path).expect("exists") };
+        let mut st = self.st.lock().unwrap();
+        let mut snap = st.items[&id].item.clone();
+        snap.relist = true;
+        st.log.push(snap);
+    }
+
+    /// Like `put`, but the change feed is not told.
+    pub fn put_silently(&self, path: &str, content: &[u8]) -> String {
+        let before = self.st.lock().unwrap().log.len();
+        let id = self.put(path, content);
+        self.st.lock().unwrap().log.truncate(before);
+        id
+    }
+
+    /// The item is being edited live (or no longer is). Like the real server, the feed
+    /// reports a session starting but never one ending.
+    pub fn set_live(&self, path: &str, live: bool) {
+        if live {
+            self.mention(path, |i| i.live = true);
+        } else {
+            self.set_live_silently(path, false);
+        }
+    }
+
+    /// The same, without telling the feed: only an upload finds out.
+    pub fn set_live_silently(&self, path: &str, live: bool) {
+        let mut st = self.st.lock().unwrap();
+        let id = st.resolve(path).expect("exists");
+        st.items.get_mut(&id).unwrap().item.live = live;
+    }
+
+    /// The server cannot hand the content over now, for this reason (or can again).
+    pub fn set_unavailable(&self, path: &str, why: Option<&str>) {
+        self.mention(path, |i| i.unavailable = why.map(String::from));
+    }
+
+    /// The signed-in person loses access to an item and everything inside it; the feed
+    /// reports each as removed because of that.
+    pub fn lose_access(&self, path: &str) {
+        let mut st = self.st.lock().unwrap();
+        let id = st.resolve(path).expect("exists");
+        st.losing = true;
+        st.remove_tree(&id, true);
+        st.losing = false;
+    }
+
+    /// Listing this folder fails (or stops failing).
+    pub fn fail_children(&self, path: &str, fail: bool) {
+        let mut st = self.st.lock().unwrap();
+        let id = if path.is_empty() { "root".to_string() } else { st.resolve(path).expect("exists") };
+        if fail { st.fail_children_of.insert(id); } else { st.fail_children_of.remove(&id); }
+    }
+
+    /// Reading the second and later pages of a full enumeration fails.
+    pub fn fail_scan(&self, fail: bool) {
+        self.st.lock().unwrap().fail_scan = fail;
+    }
+
     pub fn expire_bookmarks(&self) {
         self.st.lock().unwrap().expire_bookmarks = true;
     }
@@ -426,6 +512,9 @@ impl Remote for FakeRemote {
                 (0usize, st.log.len())
             }
             Some(l) if l.starts_with("E:") => {
+                if st.fail_scan {
+                    return Err(RemoteError::Other("connection lost".into()));
+                }
                 let mut p = l[2..].split(':');
                 (p.next().unwrap().parse().unwrap(), p.next().unwrap().parse().unwrap())
             }
@@ -518,6 +607,9 @@ impl Remote for FakeRemote {
                     .items
                     .get(item_id)
                     .ok_or_else(|| RemoteError::NotFound(item_id.into()))?;
+                if cur.item.live {
+                    return Err(RemoteError::BeingEdited(item_id.into()));
+                }
                 if etag.is_some() && cur.item.etag.as_deref() != etag {
                     return Err(RemoteError::Conflict("changed on the server".into()));
                 }
@@ -635,6 +727,9 @@ impl Remote for FakeRemote {
 
     async fn children(&self, _drive: &str, parent_id: &str) -> RemoteResult<Vec<RemoteItem>> {
         let st = self.st.lock().unwrap();
+        if st.fail_children_of.contains(parent_id) {
+            return Err(RemoteError::Other("connection lost".into()));
+        }
         if !st.items.contains_key(parent_id) || !st.visible(parent_id) {
             return Err(RemoteError::NotFound(parent_id.into()));
         }

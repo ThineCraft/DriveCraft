@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DriveCraft's ShareCraft connector: implementation plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:960px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.08rem;margin:28px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+.scroll{overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:6px;overflow-x:auto;font-size:.85em}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+</style>
+</head>
+<body>
+<main>
+<h1>DriveCraft&rsquo;s ShareCraft connector: implementation plan</h1>
+<p class="sub">Plan 2 of 2, 16 December 2026. DriveCraft branch <code>sharecraft-sync</code>, from <code>main</code> at <code>500517a</code>. Plan 1 (the ShareCraft side) is ShareCraft&rsquo;s <code>plans/2026-12-16-drivecraft-sync-server-plan.html</code> on branch <code>drivecraft-sync</code>.</p>
+
+<div class="note">
+<p><b>For agentic workers:</b> use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans, task by task.</p>
+<p><b>Goal:</b> DriveCraft signs in to a ShareCraft server and syncs its libraries both ways with the engine it already has.</p>
+<p><b>Architecture:</b> a second <code>Remote</code> implementation, <code>ShareCraftRemote</code> (<code>src/sharecraft.rs</code>), behind an <code>AnyRemote</code> enum so the command line and the app build one engine for either service; small engine additions for <code>relist</code>, <code>live</code>, <code>unavailable</code>, held uploads and lost access; a device-key sign-in beside the Microsoft one.</p>
+<p><b>Tech stack:</b> Rust 2024, reqwest, rusqlite, Tauri app with plain JS UI; tests with wiremock as for Graph.</p>
+<p><b>Spec:</b> ShareCraft&rsquo;s <code>plans/2026-12-16-drivecraft-sync-design.html</code> (D246 to D268) and, for exact routes and JSON, Plan 1 Tasks 2 to 9 (later <code>docs/sync-api.html</code>).</p>
+</div>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li>DriveCraft talks to ShareCraft only under <code>/api/sync/v1/</code> and <code>/api/uploads</code>, with <code>Authorization: Bearer &lt;device key&gt;</code>. It never holds a source&rsquo;s key (D247).</li>
+<li>Sign-in: loopback redirect on <code>127.0.0.1</code> with PKCE S256, opened in the system browser (D249). The key is stored as the Microsoft sign-in is (<code>signin.bin</code> beside it, protected for the Windows user), never in the catalog or logs.</li>
+<li>Checksums: SHA-256 hex for ShareCraft connections, QuickXorHash for Microsoft ones (D251). Existing catalogs keep working unchanged.</li>
+<li>Check the server once a minute (D263); obey <code>429 Retry-After</code> through the existing pacer (<code>src/pace.rs</code>).</li>
+<li>Never upload to a read-only library; ask before the first sync of an on-demand one, showing its size (D258).</li>
+<li>Unavailable items keep their local copies (D259). Lost access removes unchanged local copies and keeps changed ones, listed in Problems (D268).</li>
+<li>Check-out, recycle bin, seeds, metadata panel, permissions view and Sync takeover hidden for ShareCraft connections (D266).</li>
+<li>Owner&rsquo;s rules: commit on <code>sharecraft-sync</code>, never push, merge or release without the owner&rsquo;s yes; builds and logs on J: (<code>CARGO_TARGET_DIR=J:\cargo-target\drivecraft</code>); PowerShell only, never the Bash tool or Monitor; never install or launch the app from tool processes except through WMI (memory: the Claude app redirects AppData); commits end with <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>.</li>
+</ul>
+
+<h2>Review focus</h2>
+<ol class="band">
+<li>A file edited on the PC while it is <code>live</code> in ShareCraft, then the live session saves: the retry must become a conflict copy, never overwrite (Task 3, <code>held_upload_then_newer_version_keeps_both</code>).</li>
+<li>Access lost to a folder holding one changed and two unchanged files: two removed, one kept and listed (Task 3, <code>lost_access_keeps_only_changed_files</code>).</li>
+<li>A ShareCraft server answering <code>410 start_again</code> in the middle of a run: one fresh listing, no local deletions from the half-read list (Task 4, <code>start_again_mid_run_relists_without_deleting</code>).</li>
+<li>Two ShareCraft libraries with the same name on different sites: two distinct local folders (Task 6, <code>same_library_name_two_sites</code>).</li>
+<li>The device key removed in ShareCraft while DriveCraft runs: the run stops with &ldquo;signed out&rdquo; and nothing local is deleted (Task 4, <code>key_removed_mid_run_stops_cleanly</code>).</li>
+</ol>
+
+<h2>Files</h2>
+<div class="scroll"><table>
+<thead><tr><th>File</th><th>Responsibility</th></tr></thead>
+<tbody>
+<tr><td><code>src/remote.rs</code></td><td><code>RemoteItem</code> gains <code>relist</code>, <code>live</code>, <code>unavailable</code>; <code>RemoteError</code> gains <code>BeingEdited</code>; new <code>HashKind</code></td></tr>
+<tr><td><code>src/hashing.rs</code> (new)</td><td><code>hash_file(kind, path)</code> for both kinds</td></tr>
+<tr><td><code>src/catalog.rs</code></td><td><code>connections.service</code>, <code>connections.hash_kind</code></td></tr>
+<tr><td><code>src/engine.rs</code></td><td>Relist, held uploads, unavailable, lost access, read-only</td></tr>
+<tr><td><code>src/problems.rs</code></td><td>New kinds</td></tr>
+<tr><td><code>src/sharecraft.rs</code> (new)</td><td><code>ShareCraftRemote</code></td></tr>
+<tr><td><code>src/any_remote.rs</code> (new)</td><td><code>AnyRemote</code> enum implementing <code>Remote</code></td></tr>
+<tr><td><code>src/sharecraft_auth.rs</code> (new)</td><td>Device-key sign-in and storage</td></tr>
+<tr><td><code>src/main.rs</code>, <code>app/src/main.rs</code>, <code>app/ui/app.js</code>, <code>app/ui/index.html</code>, <code>app/ui/mock.js</code></td><td>Sign-in, library picker, hiding Microsoft-only features</td></tr>
+<tr><td><code>tests/sharecraft.rs</code> (new), <code>tests/common/mod.rs</code></td><td>Stand-in ShareCraft on wiremock</td></tr>
+</tbody>
+</table></div>
+<pre>$env:CARGO_TARGET_DIR='J:\cargo-target\drivecraft'
+cargo test --test &lt;file&gt;        # and: cargo test --lib &lt;module&gt;</pre>
+
+<h3>Task 1: Checksum kind and the catalog</h3>
+<pre>// remote.rs
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum HashKind { QuickXor, Sha256 }   // as_str "quickxor" | "sha256"
+// hashing.rs
+pub fn hash_file(kind: HashKind, path: &amp;Path) -&gt; std::io::Result&lt;(u64, String)&gt;   // QuickXor: base64 as today; Sha256: lowercase hex
+// catalog.rs: Connection gains  pub service: Service, pub hash_kind: HashKind
+pub fn add_connection(..., service: Service, hash_kind: HashKind) -&gt; Result&lt;i64&gt;</pre>
+<ul class="band">
+<li>Catalog upgrade adds both columns with defaults <code>'microsoft'</code> and <code>'quickxor'</code>. <code>Service</code> is <code>site::Service</code>.</li>
+<li>Every <code>quickxor::hash_file</code> call in <code>engine.rs</code> becomes <code>hashing::hash_file(self.conn.hash_kind, …)</code>.</li>
+</ul>
+- [ ] Tests: <code>sha256_and_quickxor_of_known_bytes</code> (empty file and &ldquo;abc&rdquo;: SHA-256 <code>ba7816bf…15ad</code>); <code>old_catalog_upgrades_to_microsoft_quickxor</code>; existing <code>tests/engine.rs</code> passes unchanged. Fail, implement, pass, commit <code>Checksum kind per connection (ShareCraft D251)</code>.
+
+<h3>Task 2: Remote types</h3>
+<pre>// RemoteItem gains
+pub relist: bool, pub live: bool, pub unavailable: Option&lt;String&gt;,
+pub no_access: bool,   // with deleted: removed because the person lost access, not deleted on the server
+// RemoteError gains
+#[error("being edited: {0}")] BeingEdited(String),</pre>
+- [ ] Graph sets the new fields to <code>false</code>/<code>None</code>. Tests: existing suites pass. Commit <code>Remote: relist, live, unavailable, being edited</code>.
+
+<h3>Task 3: Engine behaviour</h3>
+<p><b>Files:</b> <code>src/engine.rs</code>, <code>src/problems.rs</code>; tests in <code>tests/engine.rs</code> with the existing stand-in remote, extended with the new fields.</p>
+<ul class="band">
+<li><b>Relist:</b> a folder item with <code>relist</code> is listed again with <code>children</code>, recursively for sub-folders; items known locally under it and missing from the new listing are treated as lost access.</li>
+<li><b>Lost access (D268):</b> a <code>deleted</code> item with <code>no_access</code>, or one missing on relist: unchanged local file → deleted locally; changed local file → kept, no longer tracked (purged from <code>remote_items</code>), Problem <code>Kind::NoAccess</code> &ldquo;You no longer have access to this file in the library. Your changes are kept here.&rdquo; Folders are removed only when empty after that. (A server deletion keeps today&rsquo;s <code>Kind::Kept</code> behaviour.)</li>
+<li><b>Held upload (D256):</b> <code>RemoteError::BeingEdited</code> from <code>upload</code>, or a <code>live</code> item with a local change: no upload, no conflict copy, item stays dirty, Problem <code>Kind::BeingEdited</code> &ldquo;Being edited in ShareCraft. Your change will be sent when the editing ends.&rdquo;, cleared by the run that sends it.</li>
+<li><b>Unavailable (D259):</b> an item with <code>unavailable</code> is neither downloaded nor deleted locally; Problem <code>Kind::Unavailable</code> with the server&rsquo;s reason.</li>
+<li><b>Read-only:</b> a connection marked read-only never uploads; a local change becomes Problem <code>Kind::ReadOnly</code> &ldquo;This library is read-only. Your change is kept here and was not sent.&rdquo;</li>
+<li>The new kinds are listed in <code>Kind::ALL</code> and cleared like <code>Failed</code> (by the next run that no longer meets them), except <code>NoAccess</code>, which stays until dismissed or the file is gone.</li>
+</ul>
+- [ ] Tests: <code>relist_finds_new_and_lost_items</code>; <code>lost_access_keeps_only_changed_files</code>; <code>held_upload_waits_and_is_sent_after_live_ends</code>; <code>held_upload_then_newer_version_keeps_both</code>; <code>unavailable_keeps_local_copy</code>; <code>read_only_never_uploads</code>. Fail, implement, pass (<code>--test engine</code>), commit <code>Engine: relist, lost access, held uploads, unavailable, read-only</code>.
+
+<h3>Task 4: ShareCraftRemote</h3>
+<p><b>Files:</b> create <code>src/sharecraft.rs</code>, <code>src/any_remote.rs</code>; modify <code>src/lib.rs</code>; tests <code>tests/sharecraft.rs</code>, stand-in in <code>tests/common/mod.rs</code>.</p>
+<pre>pub struct ShareCraftRemote { /* base url, key, reqwest client, Pacer, run id */ }
+impl ShareCraftRemote {
+  pub fn new(base: url::Url, key: String) -&gt; Self
+  pub async fn server(base: &amp;url::Url) -&gt; RemoteResult&lt;ServerInfo&gt;          // GET /api/sync/v1/server
+  pub async fn libraries(&amp;self) -&gt; RemoteResult&lt;Vec&lt;LibraryInfo&gt;&gt;          // all pages
+  pub async fn end_run(&amp;self) -&gt; RemoteResult&lt;()&gt;                          // POST runs/{id}/end
+}
+pub struct LibraryInfo { pub id: String, pub site: String, pub name: String, pub kind: String,
+                         pub read_only: bool, pub on_demand: bool, pub size: u64, pub files: u64 }
+impl Remote for ShareCraftRemote { … }        // drive_id = library id
+pub enum AnyRemote { Graph(graph::Graph), ShareCraft(ShareCraftRemote) }   impl Remote for AnyRemote</pre>
+<ul class="band">
+<li><code>delta</code>: <code>link</code> <code>None</code> → <code>changes</code> without <code>after</code>; a <code>next</code> page token or bookmark is stored in <code>next_link</code>/<code>delta_link</code> as given. <code>410 start_again</code> → <code>ResyncRequired</code>.</li>
+<li>Errors: 401 → <code>Unauthorized</code>, 403 → <code>Forbidden</code>, 404 → <code>NotFound</code>, 409 <code>name_taken</code>/<code>stale_version</code> → <code>Conflict</code>, 409 <code>being_edited</code> → <code>BeingEdited</code>, 409 <code>source_read_only</code> → <code>Forbidden</code>, 429 → the pacer&rsquo;s wait.</li>
+<li><code>upload</code>: <code>/api/uploads</code> start (with <code>base</code> from the item&rsquo;s etag for <code>Replace</code>, <code>modified</code> from <code>mtime_ns</code>), chunks of 8 MiB with <code>Content-Range</code>, resume from <code>GET /api/uploads/{id}</code> after a failure, then finish; every write carries <code>X-Sync-Run</code>. <code>download</code>: <code>…/content</code> with <code>Range</code> to resume a partial file, checked against <code>X-Sha256</code>.</li>
+<li>The engine calls <code>end_run</code> at the end of a run through a new default method <code>Remote::end_run(&amp;self) -&gt; impl Future&lt;Output = RemoteResult&lt;()&gt;&gt;</code> (Graph: nothing).</li>
+<li><code>tests/common</code> gains a stand-in ShareCraft built on wiremock that keeps a small tree in memory and answers the routes of Plan 1 (enough for these tests, not a second server).</li>
+</ul>
+- [ ] Tests: <code>first_listing_then_changes</code>; <code>start_again_mid_run_relists_without_deleting</code>; <code>upload_resumes_after_cut</code>; <code>download_resumes_and_checks_sha</code>; <code>errors_map_to_remote_errors</code>; <code>run_end_is_sent</code>; <code>key_removed_mid_run_stops_cleanly</code>; <code>sync_round_trip_through_engine</code> (engine + stand-in: create, edit, rename, delete on both sides). Fail, implement, pass (<code>--test sharecraft</code>), commit <code>ShareCraft connector</code>.
+
+<h3>Task 5: Sign-in</h3>
+<p><b>Files:</b> create <code>src/sharecraft_auth.rs</code>; modify <code>src/main.rs</code> (<code>Login</code> accepts a ShareCraft address; <code>Whoami</code>, <code>Logout</code>), tests <code>tests/auth.rs</code>.</p>
+<pre>pub struct ShareCraftSignIn { pub server: url::Url, pub key: String, pub key_id: String, pub person: Identity }
+pub async fn sign_in(server: &amp;url::Url, device: &amp;str, open_browser: impl Fn(&amp;str)) -&gt; anyhow::Result&lt;ShareCraftSignIn&gt;
+pub fn save(store: &amp;Path, s: &amp;ShareCraftSignIn) -&gt; anyhow::Result&lt;()&gt;
+pub fn load(store: &amp;Path) -&gt; anyhow::Result&lt;Vec&lt;ShareCraftSignIn&gt;&gt;      // one per server
+pub fn forget(store: &amp;Path, server: &amp;url::Url) -&gt; anyhow::Result&lt;()&gt;</pre>
+<ul class="band">
+<li><code>sign_in</code>: <code>server()</code> must answer <code>versions</code> containing <code>v1</code> and <code>sync: true</code> (else a clear message: &ldquo;Desktop sync is switched off on this ShareCraft server.&rdquo;); bind <code>127.0.0.1:0</code>; open <code>&lt;server&gt;/connect-device?…</code>; accept one request with <code>code</code> and matching <code>state</code> within 10 minutes; answer the browser with a short &ldquo;You can close this tab&rdquo; page; redeem with <code>POST /keys</code>; read <code>/me</code>.</li>
+<li>Device name: the computer&rsquo;s name (<code>sysinfo</code>).</li>
+<li>Storage: <code>sharecraft-signins.bin</code> beside <code>signin.bin</code>, protected the same way.</li>
+<li>The &ldquo;not available yet&rdquo; branches in <code>main.rs</code> lines 394 and 813 are replaced.</li>
+</ul>
+- [ ] Tests (stand-in server, browser replaced by a function that follows the redirect): <code>sign_in_round_trip</code>; <code>wrong_state_ignored</code>; <code>sync_off_message</code>; <code>save_load_forget</code>. Commit <code>Sign in to ShareCraft</code>.
+
+<h3>Task 6: Connecting and the command line</h3>
+<p><b>Files:</b> <code>src/main.rs</code>, <code>src/catalog.rs</code>.</p>
+<ul class="band">
+<li><code>drivecraft login https://share.example.org</code>, then <code>drivecraft connect &lt;server&gt; --library &lt;site&gt;/&lt;library&gt; --folder &lt;path&gt;</code>: finds the library in <code>libraries()</code>, refuses with a message if not found, asks (or needs <code>--yes</code>) for on-demand libraries showing the size, records <code>service=sharecraft</code>, <code>hash_kind=sha256</code>, read-only flag.</li>
+<li>Default local folder name: the library name; if taken among this PC&rsquo;s connections, <code>&lt;library&gt; (&lt;site&gt;)</code>.</li>
+<li><code>sync</code>, <code>status</code>, <code>problems</code>, <code>mode</code>, <code>disconnect</code> build <code>AnyRemote</code> from the connection&rsquo;s service. <code>seed</code>, <code>permissions</code>, <code>checkout(s)</code>, <code>checkin</code>, <code>recycle-bin</code>, <code>details</code> refuse ShareCraft connections with &ldquo;Not available for ShareCraft libraries yet.&rdquo;</li>
+</ul>
+- [ ] Tests: <code>connect_finds_library_and_records_service</code>; <code>same_library_name_two_sites</code>; <code>microsoft_only_commands_refuse_sharecraft</code>. Commit <code>Connect ShareCraft libraries from the command line</code>.
+
+<h3>Task 7: The desktop app</h3>
+<p><b>Files:</b> <code>app/src/main.rs</code>, <code>app/ui/app.js</code>, <code>app/ui/index.html</code>, <code>app/ui/mock.js</code>.</p>
+<ul class="band">
+<li><code>sign_in_at</code> handles ShareCraft addresses through Task 5; the banner &ldquo;Signing in to ShareCraft is not available yet…&rdquo; is removed and the Sign in button enabled.</li>
+<li>New command <code>sharecraft_libraries(server: String) -&gt; Result&lt;Vec&lt;LibraryInfo&gt;, String&gt;</code>; the library picker lists them grouped by site, banded, with kind, size and &ldquo;read-only&rdquo;; choosing an on-demand library shows &ldquo;This library is <i>size</i>. All of it will be downloaded through ShareCraft. Continue?&rdquo;</li>
+<li><code>connect</code> accepts a ShareCraft library id; <code>StateView</code> carries each connection&rsquo;s service so the UI hides Check out, Recycle bin, Publish seed, Details and Permissions for ShareCraft connections.</li>
+<li>Problems shows the four new kinds with their texts.</li>
+<li><code>mock.js</code> gains a ShareCraft server with two sites for the UI&rsquo;s mock mode.</li>
+</ul>
+- [ ] Check in mock mode in the browser pane: sign-in, picker, a ShareCraft connection without the hidden buttons, the four Problems texts. Commit <code>Desktop app: ShareCraft sign-in and libraries</code>.
+
+<h3>Task 8: Records</h3>
+- [ ] <code>scope.html</code>: ShareCraft integration as built (D246-D268), &ldquo;Native ShareCraft integration&rdquo; status; <code>getting-started.html</code>: how to sign in to ShareCraft and what works. Commit <code>Records: ShareCraft sync</code>.
+
+<h3>Task 9: Together with Plan 1</h3>
+- [ ] With Plan 1 built: a local ShareCraft server (launch.json, J: target) and DriveCraft built on J:, launched through WMI; run design section 8&rsquo;s checks by hand: native library both ways, file-share and S3 libraries, a conflict, a live GridCraft session on a synced file, Remove computer. Report what passed and what did not.<br>
+- [ ] melli and a DriveCraft release only with the owner&rsquo;s yes.
+</main>
+</body>
+</html>

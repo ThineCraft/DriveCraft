@@ -3,6 +3,7 @@ mod common;
 use common::FakeRemote;
 use drivecraft::catalog::{Catalog, Mode};
 use drivecraft::engine::{Engine, Options, Report};
+use drivecraft::problems::Kind;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -14,9 +15,19 @@ struct Rig {
 
 impl Rig {
     fn new(mode: Mode) -> Self {
+        Self::on(mode, drivecraft::site::Service::SharePoint)
+    }
+
+    /// A ShareCraft library. The stand-in server checksums with QuickXorHash, so that is
+    /// what the connection uses here; the engine does not care which checksum it is.
+    fn sharecraft(mode: Mode) -> Self {
+        Self::on(mode, drivecraft::site::Service::ShareCraft)
+    }
+
+    fn on(mode: Mode, service: drivecraft::site::Service) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::open_in_memory().unwrap();
-        cat.add_connection("lib", "drive", "https://contoso.sharepoint.com/sites/Team/Docs", &dir.path().join("local"), mode)
+        cat.add_connection("lib", "drive", "https://contoso.sharepoint.com/sites/Team/Docs", &dir.path().join("local"), mode, service, drivecraft::remote::HashKind::QuickXor)
             .unwrap();
         if mode == Mode::Ingest {
             std::fs::create_dir_all(dir.path().join("local")).unwrap();
@@ -553,4 +564,502 @@ async fn transfers_report_how_far_along_they_are() {
     assert_eq!((last.verb, last.done, last.total), ("downloaded", 6, 6), "the last report says it is finished");
     assert_eq!(last.total_bytes, 6 * "file number 0".len() as u64);
     assert!(seen.windows(2).all(|w| w[0].done <= w[1].done), "it never goes backwards");
+}
+
+// ------------------------------------------------- ShareCraft: engine rules --
+
+fn problems_of(rig: &Rig) -> Vec<(Kind, String, String)> {
+    let id = rig.cat.connection("lib").unwrap().unwrap().id;
+    rig.cat.problems(id).unwrap().into_iter().map(|p| (p.kind, p.path, p.message)).collect()
+}
+
+const LOST: &str = "You no longer have access to this file in the library. Your changes are kept here.";
+const HELD: &str = "Being edited in ShareCraft. Your change will be sent when the editing ends.";
+const READ_ONLY: &str = "This library is read-only. Your change is kept here and was not sent.";
+
+#[tokio::test]
+async fn relist_finds_new_and_lost_items() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    rig.remote.put("docs/keep.txt", b"keep");
+    rig.remote.put("docs/gone.txt", b"gone");
+    rig.remote.put("docs/sub/deep.txt", b"deep");
+    rig.remote.put("other/x.txt", b"x");
+    assert_eq!(rig.run().await.downloaded, 4);
+
+    // The feed was not told about any of this; only the folder is marked for a relist.
+    rig.remote.put_silently("docs/new.txt", b"new");
+    rig.remote.put_silently("docs/sub/newer.txt", b"newer");
+    rig.remote.remove_silently("docs/gone.txt");
+    rig.remote.remove_silently("docs/sub/deep.txt");
+    rig.remote.remove_silently("other/x.txt");
+    rig.remote.relist("docs");
+
+    let r = rig.run().await;
+    assert_eq!(r.failed, 0, "{:?}", r.warnings);
+    assert_eq!(rig.read("docs/new.txt").as_deref(), Some("new"));
+    assert_eq!(rig.read("docs/sub/newer.txt").as_deref(), Some("newer"));
+    assert_eq!(rig.read("docs/keep.txt").as_deref(), Some("keep"));
+    assert!(!rig.path("docs/gone.txt").exists(), "missing from the relist: lost, unchanged, removed");
+    assert!(!rig.path("docs/sub/deep.txt").exists());
+    assert!(rig.path("other/x.txt").exists(), "outside the relisted folder nothing is judged");
+    assert_eq!(rig.remote.full_scans(), 1, "a relist is not a rescan");
+    assert_eq!(problems_of(&rig), vec![]);
+    assert_eq!(rig.remote.writes(), 0);
+
+    // The relist is done: nothing more to do.
+    assert_eq!(rig.run().await.changes(), 0);
+}
+
+#[tokio::test]
+async fn relisting_the_root_never_deletes_it() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    rig.remote.put("a.txt", b"a");
+    rig.remote.put("b/c.txt", b"c");
+    rig.run().await;
+
+    rig.remote.remove_silently("a.txt");
+    rig.remote.put_silently("d.txt", b"d");
+    rig.remote.relist("");
+    let r = rig.run().await;
+    assert_eq!(r.failed, 0, "{:?}", r.warnings);
+    assert!(rig.local().is_dir(), "the local sync folder stays");
+    assert!(!rig.path("a.txt").exists());
+    assert_eq!(rig.read("d.txt").as_deref(), Some("d"));
+    assert_eq!(rig.read("b/c.txt").as_deref(), Some("c"));
+    assert_eq!(rig.remote.writes(), 0);
+
+    // And the run after it still works: the root is still known.
+    rig.remote.put("e.txt", b"e");
+    assert_eq!(rig.run().await.downloaded, 1);
+}
+
+#[tokio::test]
+async fn lost_access_keeps_only_changed_files() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    let id = rig.cat.connection("lib").unwrap().unwrap().id;
+    let one = rig.remote.put("dir/one.txt", b"one");
+    rig.remote.put("dir/two.txt", b"two");
+    rig.remote.put("dir/three.txt", b"three");
+    rig.run().await;
+    rig.write("dir/two.txt", "two, edited here");
+
+    rig.remote.lose_access("dir");
+    let r = rig.run().await;
+    assert_eq!(r.failed, 0, "{:?}", r.warnings);
+    assert!(!rig.path("dir/one.txt").exists());
+    assert!(!rig.path("dir/three.txt").exists());
+    assert_eq!(rig.read("dir/two.txt").as_deref(), Some("two, edited here"));
+    assert_eq!(
+        problems_of(&rig),
+        vec![(Kind::NoAccess, "dir/two.txt".to_string(), LOST.to_string())]
+    );
+    assert!(rig.cat.remote_get(id, &one).unwrap().is_none(), "no longer tracked");
+    assert_eq!(rig.remote.writes(), 0, "nothing is sent to a library the person lost");
+
+    // It stays kept, listed and unsent for as long as it is there.
+    let r = rig.run().await;
+    assert_eq!(r.failed, 0, "{:?}", r.warnings);
+    assert_eq!(rig.remote.writes(), 0);
+    assert_eq!(rig.read("dir/two.txt").as_deref(), Some("two, edited here"));
+    assert_eq!(problems_of(&rig).len(), 1, "stays until dismissed or the file is gone");
+
+    std::fs::remove_file(rig.path("dir/two.txt")).unwrap();
+    rig.run().await;
+    assert_eq!(problems_of(&rig), vec![], "the file is gone, so is the problem");
+}
+
+#[tokio::test]
+async fn a_server_deletion_still_says_kept() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    rig.remote.put("a.txt", b"a");
+    rig.run().await;
+    rig.write("a.txt", "edited here");
+    rig.remote.remove("a.txt");
+    rig.run().await;
+    let listed = problems_of(&rig);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, Kind::Kept);
+}
+
+#[tokio::test]
+async fn full_relist_after_a_day_treats_missing_items_as_lost() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    let id = rig.cat.connection("lib").unwrap().unwrap().id;
+    rig.remote.put("a.txt", b"a");
+    rig.remote.put("b.txt", b"b");
+    rig.run().await;
+    assert_eq!(rig.remote.full_scans(), 1);
+    assert!(rig.cat.connection("lib").unwrap().unwrap().last_full.is_some(), "the full listing is dated");
+
+    // Within a day nothing is listed again, so a silent removal goes unnoticed.
+    rig.remote.remove_silently("a.txt");
+    rig.remote.remove_silently("b.txt");
+    rig.run().await;
+    assert_eq!(rig.remote.full_scans(), 1);
+    assert!(rig.path("a.txt").exists());
+    rig.write("b.txt", "b, edited here");
+
+    // A day and an hour later the whole library is listed from scratch.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    rig.cat.set_last_full(id, now - 25 * 3600).unwrap();
+    let r = rig.run().await;
+    assert_eq!(r.failed, 0, "{:?}", r.warnings);
+    assert_eq!(rig.remote.full_scans(), 2);
+    assert!(!rig.path("a.txt").exists(), "unchanged and missing: removed");
+    assert_eq!(rig.read("b.txt").as_deref(), Some("b, edited here"), "changed and missing: kept");
+    assert_eq!(problems_of(&rig), vec![(Kind::NoAccess, "b.txt".to_string(), LOST.to_string())]);
+    assert_eq!(rig.remote.writes(), 0);
+    assert!(rig.cat.connection("lib").unwrap().unwrap().last_full.unwrap() >= now, "dated again");
+
+    rig.run().await;
+    assert_eq!(rig.remote.full_scans(), 2, "once a day, not every run");
+}
+
+#[tokio::test]
+async fn microsoft_libraries_are_never_listed_in_full_again() {
+    let rig = Rig::new(Mode::Sync);
+    let id = rig.cat.connection("lib").unwrap().unwrap().id;
+    rig.remote.put("a.txt", b"a");
+    rig.run().await;
+    rig.cat.set_last_full(id, 0).unwrap();
+    rig.run().await;
+    assert_eq!(rig.remote.full_scans(), 1);
+}
+
+#[tokio::test]
+async fn held_upload_waits_and_is_sent_after_live_ends() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    rig.remote.put("a.txt", b"v1");
+    rig.run().await;
+    rig.remote.set_live("a.txt", true);
+    rig.run().await;
+
+    rig.write("a.txt", "v2 from the PC");
+    for _ in 0..2 {
+        let r = rig.run().await;
+        assert_eq!(r.uploaded, 0);
+        assert_eq!(r.conflicts, 0);
+        assert_eq!(r.failed, 0, "{:?}", r.warnings);
+        assert_eq!(rig.remote.read("a.txt").unwrap(), b"v1");
+        assert_eq!(names(&rig.local()), vec!["a.txt"], "no conflict copy");
+        assert_eq!(problems_of(&rig), vec![(Kind::BeingEdited, "a.txt".to_string(), HELD.to_string())]);
+    }
+
+    // The session ends. The change feed never says so; the next run's upload finds out.
+    rig.remote.set_live("a.txt", false);
+    let r = rig.run().await;
+    assert_eq!(r.uploaded, 1);
+    assert_eq!(rig.remote.read("a.txt").unwrap(), b"v2 from the PC");
+    assert_eq!(names(&rig.local()), vec!["a.txt"]);
+    assert_eq!(problems_of(&rig), vec![], "cleared by the run that sent it");
+}
+
+#[tokio::test]
+async fn a_refused_upload_is_held_the_same_way() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    rig.remote.put("a.txt", b"v1");
+    rig.run().await;
+    // Nothing in the feed says it is live: only the upload finds out.
+    rig.remote.set_live_silently("a.txt", true);
+    rig.write("a.txt", "v2");
+    let r = rig.run().await;
+    assert_eq!((r.uploaded, r.conflicts, r.failed), (0, 0, 0));
+    assert_eq!(rig.remote.read("a.txt").unwrap(), b"v1");
+    assert_eq!(names(&rig.local()), vec!["a.txt"]);
+    assert_eq!(problems_of(&rig), vec![(Kind::BeingEdited, "a.txt".to_string(), HELD.to_string())]);
+
+    rig.remote.set_live_silently("a.txt", false);
+    assert_eq!(rig.run().await.uploaded, 1);
+    assert_eq!(problems_of(&rig), vec![]);
+}
+
+#[tokio::test]
+async fn held_upload_then_newer_version_keeps_both() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    rig.remote.put("a.txt", b"v1");
+    rig.run().await;
+    rig.remote.set_live("a.txt", true);
+    rig.run().await;
+    rig.write("a.txt", "v2 from the PC");
+    rig.run().await;
+    assert_eq!(rig.remote.read("a.txt").unwrap(), b"v1");
+
+    // The live session saves, then ends (the feed shows the save, not the end).
+    rig.remote.put("a.txt", b"v3 from the live session");
+    rig.remote.set_live("a.txt", false);
+    let r = rig.run().await;
+    assert_eq!(r.failed, 0, "{:?}", r.warnings);
+    assert_eq!(
+        rig.remote.read("a.txt").unwrap(),
+        b"v3 from the live session",
+        "the live session's version is never overwritten"
+    );
+    assert_eq!(rig.read("a.txt").as_deref(), Some("v3 from the live session"));
+    assert_eq!(rig.read("a (local copy).txt").as_deref(), Some("v2 from the PC"), "the PC's version is kept");
+    assert_eq!(rig.remote.read("a (local copy).txt").unwrap(), b"v2 from the PC", "and sent as its own file");
+    assert!(r.conflicts >= 1);
+}
+
+#[tokio::test]
+async fn held_upload_retried_when_live_end_not_reported() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    rig.remote.put("a.txt", b"v1");
+    rig.remote.put("b.txt", b"b1");
+    rig.run().await;
+    rig.remote.set_live("a.txt", true);
+    rig.run().await;
+    rig.write("a.txt", "v2 from the PC");
+    assert_eq!(rig.run().await.uploaded, 0);
+
+    // The session ends, which the feed never reports. Unrelated changes keep arriving.
+    rig.remote.set_live("a.txt", false);
+    rig.remote.put("b.txt", b"b2");
+    let r = rig.run().await;
+    assert_eq!((r.uploaded, r.conflicts, r.failed), (1, 0, 0), "{:?}", r.warnings);
+    assert_eq!(rig.remote.read("a.txt").unwrap(), b"v2 from the PC");
+    assert_eq!(rig.read("b.txt").as_deref(), Some("b2"));
+    assert_eq!(problems_of(&rig), vec![]);
+}
+
+#[tokio::test]
+async fn held_upload_never_overwrites_a_version_the_feed_did_not_show() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    rig.remote.put("a.txt", b"v1");
+    rig.run().await;
+    rig.remote.set_live("a.txt", true);
+    rig.run().await;
+    rig.write("a.txt", "v2 from the PC");
+    rig.run().await;
+
+    // The session saves and ends, and nothing in the feed shows either: the upload goes
+    // out with the old version tag and the server refuses it.
+    rig.remote.put_silently("a.txt", b"v3 from the live session");
+    rig.remote.set_live("a.txt", false);
+    let r = rig.run().await;
+    assert_eq!(rig.remote.read("a.txt").unwrap(), b"v3 from the live session");
+    assert!(r.conflicts >= 1, "{:?}", r.warnings);
+    assert_eq!(r.uploaded, 0);
+}
+
+#[tokio::test]
+async fn unavailable_keeps_local_copy() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    rig.remote.put("a.txt", b"v1");
+    rig.remote.put("b.txt", b"b");
+    rig.run().await;
+
+    // A new version that cannot be had now: the old copy stays and nothing is fetched.
+    rig.remote.put("a.txt", b"v2");
+    rig.remote.set_unavailable("a.txt", Some("still being scanned"));
+    let downloads = rig.remote.downloads();
+    let r = rig.run().await;
+    assert_eq!(r.failed, 0, "{:?}", r.warnings);
+    assert_eq!(rig.read("a.txt").as_deref(), Some("v1"), "the local copy is kept");
+    assert_eq!(rig.remote.downloads(), downloads, "not downloaded");
+    assert_eq!(
+        problems_of(&rig),
+        vec![(Kind::Unavailable, "a.txt".to_string(), "still being scanned".to_string())]
+    );
+    assert_eq!(rig.remote.writes(), 0);
+
+    // Still unavailable and then gone from the server: not deleted here either way.
+    let r = rig.run().await;
+    assert_eq!(r.deleted_local, 0);
+    assert_eq!(rig.read("a.txt").as_deref(), Some("v1"));
+    assert_eq!(problems_of(&rig).len(), 1, "listed again by the next run");
+
+    // Available again: it comes down and the problem goes.
+    rig.remote.set_unavailable("a.txt", None);
+    let r = rig.run().await;
+    assert_eq!(r.downloaded, 1);
+    assert_eq!(rig.read("a.txt").as_deref(), Some("v2"));
+    assert_eq!(problems_of(&rig), vec![]);
+}
+
+#[tokio::test]
+async fn an_unavailable_new_file_is_not_downloaded() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    rig.remote.put("new.txt", b"n");
+    rig.remote.set_unavailable("new.txt", Some("quarantined"));
+    let r = rig.run().await;
+    assert_eq!(r.downloaded, 0);
+    assert!(!rig.path("new.txt").exists());
+    assert_eq!(problems_of(&rig), vec![(Kind::Unavailable, "new.txt".to_string(), "quarantined".to_string())]);
+}
+
+#[tokio::test]
+async fn read_only_never_uploads() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    let id = rig.cat.connection("lib").unwrap().unwrap().id;
+    rig.remote.put("a.txt", b"a");
+    rig.remote.put("gone.txt", b"g");
+    rig.run().await;
+    rig.cat.set_read_only(id, true).unwrap();
+
+    rig.write("a.txt", "edited");
+    rig.write("new.txt", "brand new");
+    rig.write("folder/inner.txt", "in a new folder");
+    std::fs::remove_file(rig.path("gone.txt")).unwrap();
+    let r = rig.run().await;
+    assert_eq!(r.failed, 0, "{:?}", r.warnings);
+    assert_eq!((r.uploaded, r.remote_folders_created, r.deleted_remote), (0, 0, 0));
+    assert_eq!(rig.remote.writes(), 0);
+    assert_eq!(rig.remote.read("a.txt").unwrap(), b"a");
+    assert!(rig.remote.exists("gone.txt"), "a deletion here is not sent either");
+    assert!(!rig.remote.exists("new.txt"));
+    assert!(!rig.remote.exists("folder"));
+    let listed = problems_of(&rig);
+    for path in ["a.txt", "new.txt", "folder"] {
+        assert!(
+            listed.contains(&(Kind::ReadOnly, path.to_string(), READ_ONLY.to_string())),
+            "{path} should be listed: {listed:?}"
+        );
+    }
+    // Kept here, exactly as they were.
+    assert_eq!(rig.read("a.txt").as_deref(), Some("edited"));
+    assert_eq!(rig.read("new.txt").as_deref(), Some("brand new"));
+
+    // Run again: still nothing sent.
+    rig.run().await;
+    assert_eq!(rig.remote.writes(), 0);
+}
+#[tokio::test]
+async fn lost_access_kept_file_not_uploaded_after_failed_run() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    let id = rig.cat.connection("lib").unwrap().unwrap().id;
+    rig.remote.put("dir/two.txt", b"two");
+    rig.run().await;
+    rig.write("dir/two.txt", "two, edited here");
+    rig.remote.lose_access("dir");
+    rig.run().await;
+    // As if the run had stopped before its problems were stored: no problem rows at all.
+    rig.cat.record_stopped(id, "stopped", 1).unwrap();
+    rig.cat.dismiss_lasting(id).unwrap();
+    assert!(problems_of(&rig).iter().all(|p| p.0 != Kind::NoAccess));
+    rig.run().await;
+    assert_eq!(rig.remote.writes(), 0);
+    assert!(!rig.remote.exists("dir"));
+    assert_eq!(rig.read("dir/two.txt").as_deref(), Some("two, edited here"));
+}
+
+#[tokio::test]
+async fn lost_access_kept_file_not_uploaded_after_dismiss() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    let id = rig.cat.connection("lib").unwrap().unwrap().id;
+    rig.remote.put("dir/two.txt", b"two");
+    rig.run().await;
+    rig.write("dir/two.txt", "two, edited here");
+    rig.remote.lose_access("dir");
+    rig.run().await;
+    assert!(rig.cat.dismiss_problem(id, Kind::NoAccess, "dir/two.txt").unwrap());
+    rig.run().await;
+    assert_eq!(rig.remote.writes(), 0);
+    assert!(!rig.remote.exists("dir/two.txt"));
+
+    // Once the file is gone from the path the block goes with it.
+    std::fs::remove_file(rig.path("dir/two.txt")).unwrap();
+    rig.run().await;
+    rig.write("dir/two.txt", "a new file at the same path");
+    rig.remote.mkdir("dir");
+    rig.run().await;
+    assert!(rig.remote.exists("dir/two.txt"), "an ordinary new file again");
+}
+
+#[tokio::test]
+async fn nested_lost_folder_keeps_changed_file() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    rig.remote.put("top/mid/deep/a.txt", b"a");
+    rig.remote.put("top/mid/b.txt", b"b");
+    rig.remote.put("top/c.txt", b"c");
+    rig.remote.put("empty/d.txt", b"d");
+    rig.run().await;
+    rig.write("top/mid/deep/a.txt", "a, edited here");
+    rig.remote.lose_access("top");
+    rig.remote.lose_access("empty");
+    let r = rig.run().await;
+    assert_eq!(r.failed, 0, "{:?}", r.warnings);
+    assert_eq!(rig.read("top/mid/deep/a.txt").as_deref(), Some("a, edited here"));
+    assert!(!rig.path("top/mid/b.txt").exists());
+    assert!(!rig.path("top/c.txt").exists());
+    assert!(rig.path("top/mid/deep").is_dir(), "the parents of the kept file stay");
+    assert!(!rig.path("empty").exists(), "a folder with nothing kept is removed");
+    assert_eq!(
+        problems_of(&rig),
+        vec![(Kind::NoAccess, "top/mid/deep/a.txt".to_string(), LOST.to_string())]
+    );
+    rig.run().await;
+    assert_eq!(rig.remote.writes(), 0);
+    assert!(!rig.remote.exists("top"));
+}
+
+#[tokio::test]
+async fn relist_children_failure_deletes_nothing() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    rig.remote.put("docs/a.txt", b"a");
+    rig.remote.put("docs/sub/b.txt", b"b");
+    rig.run().await;
+    rig.remote.remove_silently("docs/a.txt");
+    rig.remote.remove_silently("docs/sub/b.txt");
+    rig.remote.relist("docs");
+    // The top folder lists fine; the sub-folder does not.
+    rig.remote.fail_children("docs/sub", true);
+    let r = rig.run().await;
+    assert_eq!(r.failed, 0);
+    assert!(rig.path("docs/a.txt").exists(), "a listing that did not finish judges nothing");
+    assert!(rig.path("docs/sub/b.txt").exists());
+
+    rig.remote.fail_children("docs/sub", false);
+    rig.run().await;
+    assert!(!rig.path("docs/a.txt").exists());
+    assert!(!rig.path("docs/sub/b.txt").exists());
+}
+
+#[tokio::test]
+async fn incomplete_full_relist_deletes_nothing() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    let id = rig.cat.connection("lib").unwrap().unwrap().id;
+    rig.remote.put("a.txt", b"a");
+    rig.remote.put("b.txt", b"b");
+    rig.run().await;
+    rig.remote.remove_silently("a.txt");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    rig.cat.set_last_full(id, now - 25 * 3600).unwrap();
+    rig.remote.set_page_size(1);
+    rig.remote.fail_scan(true);
+    let conn = rig.cat.connection("lib").unwrap().unwrap();
+    assert!(Engine::new(&rig.cat, &rig.remote, conn, Options::default()).run().await.is_err());
+    assert!(rig.path("a.txt").exists(), "half a listing deletes nothing");
+    assert!(rig.path("b.txt").exists());
+
+    rig.remote.fail_scan(false);
+    rig.run().await;
+    assert!(!rig.path("a.txt").exists(), "judged once the listing completed");
+    assert!(rig.path("b.txt").exists());
+}
+
+#[tokio::test]
+async fn sharecraft_resync_after_410_applies_lost_access_only_after_complete_listing() {
+    let rig = Rig::sharecraft(Mode::Sync);
+    rig.remote.put("a.txt", b"a");
+    rig.remote.put("b.txt", b"b");
+    rig.remote.put("c.txt", b"c");
+    rig.run().await;
+    rig.write("b.txt", "b, edited here");
+    rig.remote.remove_silently("a.txt");
+    rig.remote.remove_silently("b.txt");
+    rig.remote.expire_bookmarks();
+    rig.remote.set_page_size(1);
+    rig.remote.fail_scan(true);
+    let conn = rig.cat.connection("lib").unwrap().unwrap();
+    assert!(Engine::new(&rig.cat, &rig.remote, conn, Options::default()).run().await.is_err());
+    assert!(rig.path("a.txt").exists() && rig.path("b.txt").exists(), "nothing judged from half a listing");
+
+    rig.remote.fail_scan(false);
+    let r = rig.run().await;
+    assert_eq!(r.failed, 0, "{:?}", r.warnings);
+    assert!(!rig.path("a.txt").exists());
+    assert_eq!(rig.read("b.txt").as_deref(), Some("b, edited here"));
+    assert!(rig.path("c.txt").exists());
+    assert_eq!(problems_of(&rig), vec![(Kind::NoAccess, "b.txt".to_string(), LOST.to_string())]);
+    assert_eq!(rig.remote.writes(), 0);
 }

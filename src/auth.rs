@@ -382,11 +382,17 @@ async fn wait_for_code(listener: &tokio::net::TcpListener, state: &str) -> Resul
 // a file readable only by its owner.
 
 fn save_tokens(path: &Path, tokens: &TokenSet) -> Result<()> {
+    write_protected(path, &serde_json::to_vec(tokens)?)
+}
+
+/// Writes `plain` to `path` protected for the Windows user (see above), by way of a
+/// temporary file so a crash never leaves half a sign-in. Shared with the ShareCraft
+/// sign-ins, which are kept the same way.
+pub(crate) fn write_protected(path: &Path, plain: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let plain = serde_json::to_vec(tokens)?;
-    let data = protect(&plain)?;
+    let data = protect(plain)?;
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, data)?;
     #[cfg(unix)]
@@ -402,6 +408,15 @@ fn load_tokens(path: &Path) -> Option<TokenSet> {
     let data = std::fs::read(path).ok()?;
     let plain = unprotect(&data).ok()?;
     serde_json::from_slice(&plain).ok()
+}
+
+/// The counterpart of write_protected. Ok(None) when there is no file.
+pub(crate) fn read_protected(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(data) => Ok(Some(unprotect(&data)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(windows)]

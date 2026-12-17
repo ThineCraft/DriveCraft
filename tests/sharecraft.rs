@@ -1,0 +1,624 @@
+//! The ShareCraft connector, against a stand-in server (tests/common/sharecraft_standin.rs).
+
+mod common;
+
+use common::sharecraft_standin::{FakeShareCraft, KEY, LIBRARY};
+use drivecraft::catalog::{Catalog, Mode};
+use drivecraft::engine::{Engine, Options, Report};
+use drivecraft::remote::*;
+use drivecraft::sharecraft::ShareCraftRemote;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime};
+
+fn sha(b: &[u8]) -> String {
+    Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn remote(fake: &FakeShareCraft) -> ShareCraftRemote {
+    ShareCraftRemote::new(fake.url(), KEY.to_string())
+}
+
+/// Read a whole listing or change list the way the engine does.
+async fn read_all(r: &ShareCraftRemote, mut link: Option<String>) -> (Vec<RemoteItem>, String) {
+    let mut items = Vec::new();
+    loop {
+        let page = r.delta(LIBRARY, link.as_deref()).await.expect("page");
+        items.extend(page.items);
+        if let Some(d) = page.delta_link {
+            return (items, d);
+        }
+        link = Some(page.next_link.expect("next or bookmark"));
+    }
+}
+
+fn by_name<'a>(items: &'a [RemoteItem], name: &str) -> &'a RemoteItem {
+    items.iter().find(|i| i.name == name).unwrap_or_else(|| panic!("no {name} in {items:?}"))
+}
+
+// ------------------------------------------------------------ the connector --
+
+#[tokio::test]
+async fn first_listing_then_changes() {
+    let fake = FakeShareCraft::start().await;
+    for n in ["a.txt", "b.txt", "docs/c.txt", "docs/d.txt"] {
+        fake.put(n, n.as_bytes());
+    }
+    fake.set_page_size(2);
+    let r = remote(&fake);
+
+    // The first read has no bookmark, and comes in pages.
+    let first = r.delta(LIBRARY, None).await.unwrap();
+    assert!(first.next_link.is_some() && first.delta_link.is_none());
+    let (items, bookmark) = read_all(&r, None).await;
+    // The library's root is among them, since the server does not list it.
+    let root = items.iter().find(|i| i.is_root).expect("root");
+    assert_eq!(root.id, LIBRARY);
+    assert_eq!(root.parent_id, None);
+    assert_eq!(items.iter().filter(|i| !i.is_root).count(), 5, "{items:?}");
+    let a = by_name(&items, "a.txt");
+    assert_eq!(a.kind, ItemKind::File);
+    assert_eq!(a.hash.as_deref(), Some(sha(b"a.txt").as_str()));
+    assert_eq!(a.parent_id.as_deref(), Some(LIBRARY));
+    assert!(a.etag.is_some() && a.mtime_ns.is_some());
+    assert_eq!(by_name(&items, "docs").kind, ItemKind::Folder);
+    assert_eq!(fake.listing_starts(), 2);
+
+    // Later: what changed, read again until nothing more comes (two at a time here).
+    fake.set_change_cap(2);
+    fake.put("e.txt", b"new");
+    fake.put("a.txt", b"a changed");
+    fake.remove("b.txt");
+    fake.lose_access("docs/d.txt");
+    fake.set_live("docs/c.txt", true);
+    fake.relist_root();
+    let before = fake.count_requests("after=");
+    let (changes, _next) = read_all(&r, Some(bookmark)).await;
+    assert!(fake.count_requests("after=") - before >= 3, "kept asking until empty");
+    assert_eq!(by_name(&changes, "e.txt").size, 3);
+    assert_eq!(by_name(&changes, "a.txt").hash.as_deref(), Some(sha(b"a changed").as_str()));
+    assert!(by_name(&changes, "c.txt").live);
+    let gone: Vec<&RemoteItem> = changes.iter().filter(|i| i.deleted).collect();
+    assert_eq!(gone.len(), 2, "{changes:?}");
+    assert!(gone.iter().any(|g| !g.no_access));
+    assert!(gone.iter().any(|g| g.no_access));
+    let root = changes.iter().find(|i| i.is_root).expect("root relist");
+    assert!(root.relist);
+    // Nothing more: an empty read is the bookmark again.
+    let (none, _) = read_all(&r, Some(_next)).await;
+    assert!(none.is_empty());
+}
+
+#[tokio::test]
+async fn start_again_mid_run_relists_without_deleting() {
+    let fake = FakeShareCraft::start().await;
+    for n in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+        fake.put(n, n.as_bytes());
+    }
+    fake.set_page_size(2);
+    let rig = Rig::sharecraft(&fake);
+    let r1 = rig.run().await.unwrap();
+    assert_eq!(r1.downloaded, 5);
+
+    // The bookmark ages out (the server answers 410 start_again to the bookmark read),
+    // c.txt goes without a word in the change list, and the new listing fails on its
+    // second page.
+    fake.expire_bookmarks();
+    fake.remove_silently("c.txt");
+    fake.fault("page=", 0, 1, 422, json!({"error": "invalid_request"}));
+    let starts = fake.listing_starts();
+    let err = rig.run().await.expect_err("the listing was cut off");
+    assert_eq!(
+        format!("{err:#}"),
+        "reading changes from the server: server error 422 (invalid_request)"
+    );
+    assert_eq!(fake.listing_starts() - starts, 1, "one fresh listing");
+    // Nothing was deleted on the strength of a listing that was never finished.
+    for n in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+        assert!(rig.path(n).exists(), "{n} was deleted from a half-read list");
+    }
+
+    // The next run goes on with that listing, reads the rest, and only then judges.
+    rig.run().await.unwrap();
+    assert_eq!(fake.listing_starts() - starts, 1, "still one fresh listing");
+    assert!(!rig.path("c.txt").exists(), "gone from the complete listing, unchanged here");
+    for n in ["a.txt", "b.txt", "d.txt", "e.txt"] {
+        assert!(rig.path(n).exists(), "{n}");
+    }
+
+    // A 410 on a later read of one run's change list (the floor passed while reading):
+    // one fresh listing, and the edits already read are not lost.
+    fake.set_change_cap(1);
+    fake.put("d.txt", b"d two");
+    fake.put("e.txt", b"e two");
+    fake.fault("after=", 1, 1, 410, json!({"error": "start_again"}));
+    let starts = fake.listing_starts();
+    rig.run().await.unwrap();
+    assert_eq!(fake.listing_starts() - starts, 1, "one fresh listing");
+    assert_eq!(rig.read("d.txt").as_deref(), Some("d two"));
+    assert_eq!(rig.read("e.txt").as_deref(), Some("e two"));
+    assert!(rig.path("a.txt").exists() && rig.path("b.txt").exists());
+}
+
+#[tokio::test]
+async fn upload_resumes_after_cut() {
+    let fake = FakeShareCraft::start().await;
+    let mut r = remote(&fake);
+    r.chunk_size = 1000;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.bin");
+    let data: Vec<u8> = (0..2500u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&src, &data).unwrap();
+
+    // The first chunk is cut off after 400 bytes and the server answers 500.
+    fake.cut_next_chunk(400, 500);
+    let item = r
+        .upload(LIBRARY, UploadTarget::New { parent_id: LIBRARY, name: "big.bin" }, &src, Some(1_700_000_000_123_456_789))
+        .await
+        .unwrap();
+    assert_eq!(fake.read("big.bin").unwrap(), data);
+    assert_eq!(fake.put_offsets(), vec![0, 400, 1400, 2400], "resumed from what arrived");
+    assert!(fake.count_requests("GET /api/uploads/") >= 1);
+    assert_eq!(item.hash.as_deref(), Some(sha(&data).as_str()));
+    assert_eq!(item.size, 2500);
+    assert_eq!(item.mtime_ns, Some(1_700_000_000_123_456_789));
+
+    // A new file is sent with no base at all; a new version names the one it was made from.
+    let starts = fake.upload_starts();
+    assert!(starts[0].get("base").is_none(), "{}", starts[0]);
+    assert_eq!(starts[0]["parent"], LIBRARY);
+    assert_eq!(starts[0]["name"], "big.bin");
+    assert_eq!(starts[0]["sha256"], sha(&data));
+    assert_eq!(starts[0]["size"], 2500);
+    let data2: Vec<u8> = data.iter().rev().cloned().collect();
+    std::fs::write(&src, &data2).unwrap();
+    let again = r
+        .upload(LIBRARY, UploadTarget::Replace { item_id: &item.id, etag: item.etag.as_deref() }, &src, None)
+        .await
+        .unwrap();
+    assert_eq!(fake.read("big.bin").unwrap(), data2);
+    assert_eq!(again.id, item.id);
+    assert_ne!(again.etag, item.etag);
+    let starts = fake.upload_starts();
+    assert_eq!(starts[1]["doc"], item.id.as_str());
+    assert_eq!(starts[1]["base"], item.etag.as_deref().unwrap());
+    // No etag known: no base is sent, never "" (the server then sees a stale one).
+    let none = r.upload(LIBRARY, UploadTarget::Replace { item_id: &item.id, etag: None }, &src, None).await;
+    assert!(matches!(none, Err(RemoteError::Conflict(_))), "{none:?}");
+    assert!(fake.upload_starts()[2].get("base").is_none());
+
+    // Someone else changed it meanwhile: a conflict, nothing overwritten.
+    fake.put("big.bin", b"theirs");
+    let stale = r
+        .upload(LIBRARY, UploadTarget::Replace { item_id: &item.id, etag: again.etag.as_deref() }, &src, None)
+        .await;
+    assert!(matches!(stale, Err(RemoteError::Conflict(_))), "{stale:?}");
+    assert_eq!(fake.read("big.bin").unwrap(), b"theirs");
+}
+
+#[tokio::test]
+async fn download_resumes_and_checks_sha() {
+    let fake = FakeShareCraft::start().await;
+    let data: Vec<u8> = (0..3000u32).map(|i| (i % 253) as u8).collect();
+    let id = fake.put("f.bin", &data);
+    let r = remote(&fake);
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("f.part");
+
+    // Part of the file is already here from a download that was cut off.
+    std::fs::write(&dest, &data[..1200]).unwrap();
+    let got = r.download(LIBRARY, &id, &dest).await.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), data);
+    assert_eq!(got, Downloaded { size: 3000, hash: sha(&data) });
+    assert_eq!(fake.ranges(), vec!["bytes=1200-".to_string()]);
+
+    // What is there is not the start of this version: the whole file is fetched instead.
+    std::fs::write(&dest, vec![7u8; 500]).unwrap();
+    let got = r.download(LIBRARY, &id, &dest).await.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), data);
+    assert_eq!(got.hash, sha(&data));
+    assert_eq!(fake.ranges().len(), 2, "tried the resume, then went back to the start");
+
+    // No partial file: no range at all.
+    let _ = std::fs::remove_file(&dest);
+    r.download(LIBRARY, &id, &dest).await.unwrap();
+    assert_eq!(fake.ranges().len(), 2);
+
+    // A server whose checksum header does not match its bytes is not believed.
+    fake.tamper_sha(true);
+    let _ = std::fs::remove_file(&dest);
+    let bad = r.download(LIBRARY, &id, &dest).await;
+    assert!(matches!(bad, Err(RemoteError::Other(ref m)) if m.contains("checksum")), "{bad:?}");
+}
+
+#[tokio::test]
+async fn errors_map_to_remote_errors() {
+    let fake = FakeShareCraft::start().await;
+    let id = fake.put("a.txt", b"a");
+    let r = remote(&fake);
+    let item_route = format!("GET /api/sync/v1/libraries/{LIBRARY}/items/{id}");
+
+    let cases: Vec<(u16, serde_json::Value, &str)> = vec![
+        (401, json!({"error": "not_signed_in"}), "Unauthorized"),
+        (403, json!({"error": "forbidden"}), "Forbidden"),
+        (404, json!({"error": "not_found"}), "NotFound"),
+        (409, json!({"error": "name_taken", "suggested": "x"}), "Conflict"),
+        (409, json!({"error": "stale_version"}), "Conflict"),
+        (409, json!({"current": "r5"}), "Conflict"),
+        (409, json!({"error": "being_edited"}), "BeingEdited"),
+        (409, json!({"error": "source_read_only"}), "Forbidden"),
+        (403, json!({"error": "sync_off"}), "Other"),
+        (410, json!({"error": "start_again"}), "ResyncRequired"),
+        (422, json!({"error": "invalid_request"}), "Other"),
+    ];
+    for (status, body, want) in cases {
+        fake.fault(&item_route, 0, 1, status, body.clone());
+        let got = r.item(LIBRARY, &id).await.expect_err("refused");
+        let name = match &got {
+            RemoteError::Unauthorized(_) => "Unauthorized",
+            RemoteError::Forbidden(_) => "Forbidden",
+            RemoteError::NotFound(_) => "NotFound",
+            RemoteError::Conflict(_) => "Conflict",
+            RemoteError::BeingEdited(_) => "BeingEdited",
+            RemoteError::ResyncRequired => "ResyncRequired",
+            RemoteError::Other(_) => "Other",
+        };
+        assert_eq!(name, want, "{status} {body}: {got:?}");
+    }
+    // A key that is refused says plainly that the person is signed out.
+    fake.fault(&item_route, 0, 1, 401, json!({"error": "not_signed_in"}));
+    let e = r.item(LIBRARY, &id).await.unwrap_err();
+    assert!(e.to_string().contains("signed out"), "{e}");
+
+    // 429: wait as told, then the request goes through.
+    fake.throttle_once(&item_route, 1);
+    let t = Instant::now();
+    let it = r.item(LIBRARY, &id).await.unwrap();
+    assert_eq!(it.name, "a.txt");
+    assert!(t.elapsed() >= Duration::from_millis(900), "{:?}", t.elapsed());
+
+    // A write that is refused as a conflict.
+    fake.fault("POST", 0, 1, 409, json!({"error": "name_taken"}));
+    let c = r.create_folder(LIBRARY, LIBRARY, "x").await;
+    assert!(matches!(c, Err(RemoteError::Conflict(_))), "{c:?}");
+}
+
+#[tokio::test]
+async fn run_end_is_sent() {
+    let fake = FakeShareCraft::start().await;
+    let r = remote(&fake);
+    let f = r.create_folder(LIBRARY, LIBRARY, "docs").await.unwrap();
+    assert_eq!(f.name, "docs");
+    assert_eq!(f.kind, ItemKind::Folder);
+    // A second ask for the same folder returns the one that is there.
+    assert_eq!(r.create_folder(LIBRARY, LIBRARY, "docs").await.unwrap().id, f.id);
+    let moved = r.move_item(LIBRARY, &f.id, None, Some("papers")).await.unwrap();
+    assert_eq!(moved.name, "papers");
+    r.delete(LIBRARY, &f.id, None).await.unwrap();
+    assert!(!fake.exists("papers"));
+
+    let runs = fake.write_runs();
+    assert!(runs.len() >= 4);
+    let run = runs[0].clone();
+    assert!(!run.is_empty() && runs.iter().all(|x| *x == run), "every write carries one run id: {runs:?}");
+    assert!(fake.ended_runs().is_empty());
+    <ShareCraftRemote as Remote>::end_run(&r).await.unwrap();
+    assert_eq!(fake.ended_runs(), vec![run.clone()]);
+
+    // The next run is a different one.
+    r.create_folder(LIBRARY, LIBRARY, "more").await.unwrap();
+    let next = fake.write_runs().last().unwrap().clone();
+    assert_ne!(next, run);
+    r.end_run().await.unwrap();
+    assert_eq!(fake.ended_runs()[1], next);
+}
+
+#[tokio::test]
+async fn libraries_and_server_are_read() {
+    let fake = FakeShareCraft::start().await;
+    let info = ShareCraftRemote::server(&fake.url()).await.unwrap();
+    assert_eq!(info.name, "ShareCraft");
+    assert!(info.sync && info.versions == vec!["v1".to_string()]);
+    let libs = remote(&fake).libraries().await.unwrap();
+    assert_eq!(libs.len(), 2, "both pages");
+    assert_eq!(libs[0].id, LIBRARY);
+    assert_eq!((libs[0].site.as_str(), libs[0].name.as_str(), libs[0].kind.as_str()), ("Main", "Documents", "sharecraft"));
+    assert!(!libs[0].read_only && libs[1].read_only);
+    assert_eq!((libs[0].size, libs[0].files), (10, 2));
+    let me = remote(&fake).identity().await.unwrap();
+    assert_eq!(me.user_id, "u1");
+}
+
+// ------------------------------------------------------- with the engine --
+
+struct Rig<'a> {
+    cat: Catalog,
+    remote: ShareCraftRemote,
+    dir: tempfile::TempDir,
+    _fake: std::marker::PhantomData<&'a FakeShareCraft>,
+}
+
+impl<'a> Rig<'a> {
+    fn sharecraft(fake: &'a FakeShareCraft) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let cat = Catalog::open_in_memory().unwrap();
+        cat.add_connection(
+            "lib",
+            LIBRARY,
+            &fake.server.uri(),
+            &dir.path().join("local"),
+            Mode::Sync,
+            drivecraft::site::Service::ShareCraft,
+            HashKind::Sha256,
+        )
+        .unwrap();
+        Self { cat, remote: remote(fake), dir, _fake: std::marker::PhantomData }
+    }
+
+    fn path(&self, rel: &str) -> std::path::PathBuf {
+        let mut p = self.dir.path().join("local");
+        for s in rel.split('/') {
+            p.push(s);
+        }
+        p
+    }
+
+    fn read(&self, rel: &str) -> Option<String> {
+        std::fs::read_to_string(self.path(rel)).ok()
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let p = self.path(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, content).unwrap();
+        bump_mtime(&p);
+    }
+
+    async fn run(&self) -> anyhow::Result<Report> {
+        let conn = self.cat.connection("lib").unwrap().unwrap();
+        Engine::new(&self.cat, &self.remote, conn, Options::default()).run().await
+    }
+}
+
+fn bump_mtime(p: &Path) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(10);
+    let secs = NEXT.fetch_add(10, std::sync::atomic::Ordering::SeqCst);
+    let t = SystemTime::now() + Duration::from_secs(secs);
+    std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+}
+
+#[tokio::test]
+async fn key_removed_mid_run_stops_cleanly() {
+    let fake = FakeShareCraft::start().await;
+    fake.put("a.txt", b"alpha");
+    fake.put("b.txt", b"bravo");
+    fake.put("docs/c.txt", b"charlie");
+    let rig = Rig::sharecraft(&fake);
+    assert_eq!(rig.run().await.unwrap().downloaded, 3);
+
+    // The server has changes to give, and the key is removed in ShareCraft just as the
+    // first file is being fetched.
+    fake.put("a.txt", b"alpha two");
+    fake.remove("b.txt");
+    fake.put("docs/c.txt", b"charlie two");
+    fake.revoke_key_on_content();
+    let err = rig.run().await.expect_err("signed out");
+    let said = format!("{err:#}");
+    assert!(said.starts_with("Signed out of http"), "{said}");
+    assert!(said.contains("Run: drivecraft login http"), "names the command: {said}");
+    assert_eq!(said.matches("signed out").count() + said.matches("Signed out").count(), 1, "said once: {said}");
+    assert!(!said.contains("reading changes"), "{said}");
+
+    // Nothing local was deleted or half-changed.
+    assert_eq!(rig.read("a.txt").as_deref(), Some("alpha"));
+    assert_eq!(rig.read("b.txt").as_deref(), Some("bravo"));
+    assert_eq!(rig.read("docs/c.txt").as_deref(), Some("charlie"));
+    let leftovers: Vec<_> = std::fs::read_dir(rig.path("docs")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(leftovers.len(), 1, "{leftovers:?}");
+
+    // And with the key refused from the start, the run stops at the first read.
+    let err = rig.run().await.expect_err("signed out");
+    let said = format!("{err:#}");
+    assert!(said.starts_with("Signed out of http") && said.contains("Run: drivecraft login http"), "{said}");
+    assert!(!said.contains("reading changes"), "{said}");
+    assert_eq!(rig.read("b.txt").as_deref(), Some("bravo"));
+}
+
+#[tokio::test]
+async fn library_gone_keeps_local_files() {
+    let fake = FakeShareCraft::start().await;
+    fake.put("a.txt", b"alpha");
+    fake.put("docs/c.txt", b"charlie");
+    let rig = Rig::sharecraft(&fake);
+    assert_eq!(rig.run().await.unwrap().downloaded, 2);
+    rig.write("mine.txt", "only here");
+
+    // The whole library answers "not found" (removed, or access to all of it lost).
+    fake.fault("/changes", 0, 1, 404, json!({"error": "not_found"}));
+    let err = rig.run().await.expect_err("the run stops");
+    let said = "This library is no longer available to you in ShareCraft. Your files here are kept.";
+    assert_eq!(format!("{err:#}"), said);
+    for (p, c) in [("a.txt", "alpha"), ("docs/c.txt", "charlie"), ("mine.txt", "only here")] {
+        assert_eq!(rig.read(p).as_deref(), Some(c), "{p} must stay");
+    }
+    let id = rig.cat.connection("lib").unwrap().unwrap().id;
+    let listed = rig.cat.problems(id).unwrap();
+    assert!(listed.iter().any(|p| p.message == said), "{:?}", listed.iter().map(|p| &p.message).collect::<Vec<_>>());
+
+    // The next run that gets through clears it.
+    rig.run().await.unwrap();
+    assert!(rig.cat.problems(id).unwrap().iter().all(|p| p.message != said));
+    assert_eq!(rig.read("a.txt").as_deref(), Some("alpha"));
+}
+
+#[tokio::test]
+async fn unknown_parent_fetched_by_id() {
+    let fake = FakeShareCraft::start().await;
+    fake.put("y.txt", b"y");
+    let rig = Rig::sharecraft(&fake);
+    rig.run().await.unwrap();
+
+    // Later the person is given a file two folders down. A full listing names the folders
+    // above it as ordinary folders, but a bookmark read names only the file, whose parent
+    // is then unknown: it is read by its id, and so is the one above that.
+    fake.put("top/mid/x.txt", b"deep");
+    fake.hide_from_feed("top");
+    fake.hide_from_feed("top/mid");
+    let rep = rig.run().await.unwrap();
+    assert_eq!(rig.read("top/mid/x.txt").as_deref(), Some("deep"));
+    assert_eq!(rep.downloaded, 1);
+    let mid = fake.id_of("top/mid").unwrap();
+    let top = fake.id_of("top").unwrap();
+    assert_eq!(fake.count_requests(&format!("/items/{mid}")), 1, "mid read once");
+    assert_eq!(fake.count_requests(&format!("/items/{top}")), 1, "then the one above it");
+
+    // A later full listing has those folders as ordinary folders: nothing is judged missing.
+    fake.expire_bookmarks();
+    let starts = fake.listing_starts();
+    let rep = rig.run().await.unwrap();
+    assert_eq!(fake.listing_starts() - starts, 1);
+    assert_eq!(rep.deleted_local, 0);
+    assert_eq!(rig.read("top/mid/x.txt").as_deref(), Some("deep"));
+    assert_eq!(rig.read("y.txt").as_deref(), Some("y"));
+}
+
+#[tokio::test]
+async fn run_end_not_sent_when_nothing_written() {
+    let fake = FakeShareCraft::start().await;
+    let rig = Rig::sharecraft(&fake);
+    fake.put("a.txt", b"alpha");
+    // A run that only reads says nothing to the server about ending.
+    rig.run().await.unwrap();
+    assert_eq!(fake.count_requests("/runs/"), 0);
+    <ShareCraftRemote as Remote>::end_run(&rig.remote).await.unwrap();
+    assert_eq!(fake.count_requests("/runs/"), 0);
+}
+
+#[tokio::test]
+async fn end_run_failure_does_not_delay_or_fail_the_run() {
+    let fake = FakeShareCraft::start().await;
+    let rig = Rig::sharecraft(&fake);
+    rig.run().await.unwrap();
+    rig.write("new.txt", "fresh");
+    // The server fails the end call: one try, no waiting, and the run still succeeds.
+    fake.fault("/runs/", 0, 5, 500, json!({"error": "unavailable"}));
+    let t = Instant::now();
+    let r = rig.run().await.unwrap();
+    assert_eq!(r.uploaded, 1);
+    assert_eq!(fake.count_requests("/runs/"), 1, "one try");
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert_eq!(fake.read("new.txt").unwrap(), b"fresh");
+}
+
+#[tokio::test]
+async fn upload_start_is_not_tried_again_after_a_server_error() {
+    let fake = FakeShareCraft::start().await;
+    let r = remote(&fake);
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("f.bin");
+    std::fs::write(&src, b"some bytes").unwrap();
+    fake.fault("POST /api/uploads", 0, 3, 500, json!({"error": "unavailable"}));
+    let t = Instant::now();
+    let res = r.upload(LIBRARY, UploadTarget::New { parent_id: LIBRARY, name: "f.bin" }, &src, None).await;
+    assert!(res.is_err());
+    assert_eq!(fake.count_requests("POST /api/uploads"), 1, "the start was sent once");
+    assert!(t.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn delete_of_a_revisionless_file_succeeds() {
+    let fake = FakeShareCraft::start().await;
+    let id = fake.put("empty.txt", b"");
+    let r = remote(&fake);
+    r.delete(LIBRARY, &id, None).await.unwrap();
+    assert!(!fake.exists("empty.txt"));
+    assert_eq!(fake.count_requests("DELETE"), 1);
+    assert!(fake.requests().iter().any(|l| l.ends_with("?version=")), "{:?}", fake.requests());
+}
+#[tokio::test]
+async fn sync_round_trip_through_engine() {
+    let fake = FakeShareCraft::start().await;
+    fake.put("a.txt", b"alpha");
+    fake.put("docs/b.txt", b"bravo");
+    fake.set_page_size(2);
+    let rig = Rig::sharecraft(&fake);
+
+    // First sync: the whole library, the root being made up by the connector.
+    let r = rig.run().await.unwrap();
+    assert_eq!((r.downloaded, r.failed), (2, 0), "{:?}", r.warnings);
+    assert_eq!(rig.read("a.txt").as_deref(), Some("alpha"));
+    assert_eq!(rig.read("docs/b.txt").as_deref(), Some("bravo"));
+    assert!(fake.ended_runs().is_empty(), "a run that wrote nothing is not ended");
+
+    // The server asks for the top level to be listed again, as after an access change.
+    fake.relist_root();
+    let r = rig.run().await.unwrap();
+    assert_eq!(r.failed, 0, "{:?}", r.warnings);
+    assert_eq!(rig.read("a.txt").as_deref(), Some("alpha"));
+    assert_eq!(rig.read("docs/b.txt").as_deref(), Some("bravo"));
+
+    // Create, edit on this PC.
+    rig.write("new.txt", "fresh");
+    rig.write("a.txt", "alpha edited here");
+    rig.write("made/inner.txt", "inside");
+    let r = rig.run().await.unwrap();
+    assert_eq!((r.uploaded, r.failed), (3, 0), "{:?}", r.warnings);
+    assert_eq!(fake.read("new.txt").unwrap(), b"fresh");
+    assert_eq!(fake.read("a.txt").unwrap(), b"alpha edited here");
+    assert_eq!(fake.read("made/inner.txt").unwrap(), b"inside");
+    assert!(fake.upload_starts().iter().all(|s| s["sha256"].as_str().is_some_and(|h| h.len() == 64)));
+    let runs = fake.write_runs();
+    assert!(!runs.is_empty() && runs.iter().all(|x| !x.is_empty()));
+    assert_eq!(fake.ended_runs(), vec![runs[0].clone()], "the run that wrote was ended");
+
+    // Create, edit, rename, delete on the server.
+    fake.put("docs/b.txt", b"bravo edited there");
+    fake.put("c.txt", b"charlie");
+    fake.rename("docs", "papers");
+    fake.remove("new.txt");
+    let r = rig.run().await.unwrap();
+    assert_eq!(r.failed, 0, "{:?}", r.warnings);
+    assert_eq!(rig.read("papers/b.txt").as_deref(), Some("bravo edited there"));
+    assert_eq!(rig.read("c.txt").as_deref(), Some("charlie"));
+    assert!(!rig.path("docs").exists() && !rig.path("new.txt").exists());
+
+    // Rename and delete on this PC.
+    std::fs::rename(rig.path("c.txt"), rig.path("c2.txt")).unwrap();
+    std::fs::remove_file(rig.path("made/inner.txt")).unwrap();
+    let r = rig.run().await.unwrap();
+    assert_eq!(r.failed, 0, "{:?}", r.warnings);
+    assert!(fake.exists("c2.txt") && !fake.exists("c.txt"));
+    assert!(!fake.exists("made/inner.txt"));
+    assert_eq!(fake.read("c2.txt").unwrap(), b"charlie");
+
+    // Quiet again.
+    let r = rig.run().await.unwrap();
+    assert_eq!((r.uploaded, r.downloaded, r.deleted_local, r.deleted_remote), (0, 0, 0, 0));
+}
+
+#[tokio::test]
+async fn upload_with_no_stored_version_never_overwrites_a_server_revision() {
+    let fake = FakeShareCraft::start().await;
+    fake.put("a.txt", b"server v1");
+    let rig = Rig::sharecraft(&fake);
+    rig.run().await.unwrap();
+
+    // The catalog has lost the version tag of a file that has revisions on the server.
+    let conn = rig.cat.connection("lib").unwrap().unwrap();
+    let local = rig.cat.local_by_path(conn.id, "a.txt").unwrap().unwrap();
+    let mut row = rig.cat.remote_get(conn.id, &local.id).unwrap().unwrap();
+    row.etag = None;
+    rig.cat.upsert_remote_clean(&conn, &row).unwrap();
+
+    // A change made here is sent with no base. The server answers 409 for that (a missing
+    // base is only right for a file with no revision), so nothing is overwritten.
+    rig.write("a.txt", "PC edit");
+    let before = fake.upload_starts().len();
+    let r = rig.run().await.unwrap();
+    let starts = fake.upload_starts();
+    assert!(starts.len() > before && starts[before].get("base").is_none(), "{starts:?}");
+    assert_eq!(fake.read("a.txt").unwrap(), b"server v1", "the server's version stands");
+    assert_eq!((r.uploaded, r.failed), (0, 0), "{:?}", r.warnings);
+    assert!(r.conflicts >= 1, "kept as a conflict, not sent over the top");
+}

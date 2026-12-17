@@ -165,7 +165,7 @@ mod tests {
     fn the_list_follows_the_server_and_keeps_first_seen_times() {
         let cat = Catalog::open_in_memory().unwrap();
         let conn = cat
-            .add_connection("lib", "d", "https://x/lib", std::path::Path::new("/tmp/none"), Mode::Sync)
+            .add_connection("lib", "d", "https://x/lib", std::path::Path::new("/tmp/none"), Mode::Sync, crate::site::Service::SharePoint, crate::remote::HashKind::QuickXor)
             .unwrap();
         cat.local_upsert(
             conn.id,

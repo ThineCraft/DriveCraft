@@ -1,6 +1,9 @@
 use anyhow::{anyhow, bail, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use drivecraft::any_remote::AnyRemote;
 use drivecraft::auth::{self, Authenticator};
+use drivecraft::site::Service;
+use std::io::IsTerminal;
 use drivecraft::catalog::{Catalog, Connection, Mode};
 use drivecraft::engine::{Engine, Options, Report};
 use drivecraft::graph::GraphClient;
@@ -61,6 +64,9 @@ enum Cmd {
     },
     /// Sign in with a work or school account.
     Login {
+        /// A ShareCraft server to sign in to, such as sharecraft.example.com. Leave it out
+        /// to sign in to Microsoft 365.
+        address: Option<String>,
         /// Ask only for permission to read. DriveCraft then cannot change the server.
         #[arg(long)]
         read_only: bool,
@@ -68,16 +74,30 @@ enum Cmd {
         #[arg(long)]
         device_code: bool,
     },
-    /// Forget the saved sign-in.
-    Logout,
+    /// Forget the saved sign-in, or only the one for a ShareCraft server.
+    Logout {
+        /// A ShareCraft server to sign out of. Leave it out to forget every sign-in.
+        address: Option<String>,
+    },
     /// Show who is signed in.
     Whoami,
     /// Connect a document library to a local folder.
     Connect {
-        /// The library's address copied from the browser, or the word "onedrive".
+        /// The library's address copied from the browser, or the word "onedrive". For
+        /// ShareCraft, the server's address (after drivecraft login <address>).
         address: String,
         /// The local folder. Its name is yours to choose.
-        folder: PathBuf,
+        folder: Option<PathBuf>,
+        /// The local folder, written as an option. For ShareCraft, leave both out to use
+        /// a folder named for the library, here.
+        #[arg(long = "folder", value_name = "PATH", conflicts_with = "folder")]
+        folder_flag: Option<PathBuf>,
+        /// ShareCraft only: the library, as <site>/<library>, or its id.
+        #[arg(long)]
+        library: Option<String>,
+        /// ShareCraft only: agree without asking to copy an on-demand library.
+        #[arg(long)]
+        yes: bool,
         #[arg(long, value_enum, default_value = "archive")]
         mode: ModeArg,
         /// A short name for this connection. Defaults to the folder's name.
@@ -299,9 +319,31 @@ fn net_since(now: NetStats, before: NetStats) -> NetStats {
     }
 }
 
+/// The servers a run talks to: Microsoft 365 through one client, and each ShareCraft
+/// server it needs with this computer's key for it.
+/// A client that could not be made (not signed in, a sign-in that cannot be read) keeps
+/// the reason, which is then said for each connection that needed it.
+struct Remotes {
+    microsoft: Option<Result<AnyRemote<Authenticator>, String>>,
+    sharecraft: Vec<(String, Result<AnyRemote<Authenticator>, String>)>,
+}
+
+impl Remotes {
+    fn of(&self, conn: &Connection) -> Result<&AnyRemote<Authenticator>, &str> {
+        let made = match conn.service {
+            Service::SharePoint => self.microsoft.as_ref().expect("a Microsoft client was tried"),
+            Service::ShareCraft => {
+                let server = conn.web_url.trim_end_matches('/');
+                &self.sharecraft.iter().find(|(s, _)| s == server).expect("a ShareCraft client was tried").1
+            }
+        };
+        made.as_ref().map_err(|e| e.as_str())
+    }
+}
+
 async fn sync_once(
     cat: &Catalog,
-    graph: &GraphClient<Authenticator>,
+    remotes: &Remotes,
     log: &Arc<RunLog>,
     conns: &[Connection],
     opts: &Options,
@@ -315,7 +357,19 @@ async fn sync_once(
     };
     for conn in conns {
         let conn = cat.connection_by_id(conn.id)?;
-        if conn.mode != Mode::Archive && !can_write && !opts.dry_run {
+        let remote = match remotes.of(&conn) {
+            Ok(r) => r,
+            Err(why) => {
+                say(&format!("{}: stopped: {why}", conn.name));
+                if !opts.dry_run {
+                    let _ = cat.record_stopped(conn.id, why, drivecraft::problems::unix_now());
+                }
+                ok = false;
+                continue;
+            }
+        };
+        // The Microsoft sign-in may be read-only; a ShareCraft library says for itself.
+        if conn.service == Service::SharePoint && conn.mode != Mode::Archive && !can_write && !opts.dry_run {
             say(&format!(
                 "{}: skipped. You signed in read-only, which cannot {}. Run: drivecraft login",
                 conn.name,
@@ -332,9 +386,13 @@ async fn sync_once(
             conn.local_path.display(),
             conn.web_url
         ));
-        let before = graph.stats();
+        let stats = |r: &AnyRemote<Authenticator>| match r {
+            AnyRemote::Graph(g) => g.stats(),
+            AnyRemote::ShareCraft(_) => NetStats::default(),
+        };
+        let before = stats(remote);
         let engine_log = log.clone();
-        let engine = Engine::new(cat, graph, conn.clone(), opts.clone()).with_log(move |line| {
+        let engine = Engine::new(cat, remote, conn.clone(), opts.clone()).with_log(move |line| {
             engine_log.line(line);
             let important = line.starts_with("warning:")
                 || line.starts_with("failed:")
@@ -349,7 +407,7 @@ async fn sync_once(
                 for line in report_lines(&conn, &report, opts.dry_run) {
                     say(&line);
                 }
-                for line in runlog::run_details(&report, &net_since(graph.stats(), before)) {
+                for line in runlog::run_details(&report, &net_since(stats(remote), before)) {
                     log.line(&line);
                     if !quiet {
                         println!("  {line}");
@@ -357,8 +415,11 @@ async fn sync_once(
                 }
                 ok &= report.failed == 0;
                 if !opts.dry_run {
-                    if let Err(e) = drivecraft::checkouts::refresh(cat, graph, &conn).await {
-                        log.line(&format!("could not list checked-out files: {e:#}"));
+                    // Check-out is a Microsoft 365 feature.
+                    if let AnyRemote::Graph(graph) = remote {
+                        if let Err(e) = drivecraft::checkouts::refresh(cat, graph, &conn).await {
+                            log.line(&format!("could not list checked-out files: {e:#}"));
+                        }
                     }
                 }
             }
@@ -384,6 +445,21 @@ async fn main() {
     }
 }
 
+/// Asks a yes or no question on the terminal. Anything but y or yes is a no.
+fn ask_yes(question: &str) -> bool {
+    use std::io::Write;
+    print!("{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).is_ok() && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// The address typed for a ShareCraft server, as a web address. `https` unless the
+/// person typed `http://` (for a server on their own network).
+fn sharecraft_server(typed: &str) -> Result<url::Url> {
+    drivecraft::site::sharecraft_server(typed)
+}
+
 async fn run(cli: Cli) -> Result<bool> {
     let home = Home::locate()?;
     match cli.cmd {
@@ -392,7 +468,7 @@ async fn run(cli: Cli) -> Result<bool> {
                 Some(typed) => {
                     let at = drivecraft::site::read(&typed)?;
                     if at.service == drivecraft::site::Service::ShareCraft {
-                        anyhow::bail!("{}: signing in to ShareCraft is not available yet", at.host);
+                        anyhow::bail!("{}: ShareCraft needs no setup. Run: drivecraft login {}", at.host, at.host);
                     }
                     let tenant = drivecraft::site::sharepoint_tenant(&at.host).await?;
                     println!("{} belongs to tenant {tenant}", at.host);
@@ -404,7 +480,17 @@ async fn run(cli: Cli) -> Result<bool> {
             }
             println!("Saved. Next: drivecraft login --read-only");
         }
-        Cmd::Login { read_only, device_code } => {
+        Cmd::Login { address: Some(typed), .. } => {
+            let server = sharecraft_server(&typed)?;
+            let signed = drivecraft::sharecraft_auth::sign_in(&server, &sysinfo::computer_name(), |page| {
+                println!("Opening your browser to allow this computer. If it does not open, go to:\n{page}");
+                let _ = open::that(page);
+            })
+            .await?;
+            drivecraft::sharecraft_auth::save(&home.sharecraft_store(), &signed)?;
+            println!("Signed in to {} as {}.", signed.server, signed.person.name);
+        }
+        Cmd::Login { read_only, device_code, address: None } => {
             let auth = home.authenticator()?;
             let scopes = if read_only {
                 auth::scopes_read_only()
@@ -425,23 +511,87 @@ async fn run(cli: Cli) -> Result<bool> {
                 if tokens.can_write() { "read and write" } else { "read only" }
             );
         }
-        Cmd::Logout => {
-            home.authenticator()?.logout()?;
+        Cmd::Logout { address: Some(typed) } => {
+            let server = sharecraft_server(&typed)?;
+            drivecraft::sharecraft_auth::forget(&home.sharecraft_store(), &server)?;
+            println!("Signed out of {server} on this machine. Remove this computer from your ShareCraft Computers page to end its access there too.");
+        }
+        Cmd::Logout { address: None } => {
+            if let Ok(auth) = home.authenticator() {
+                auth.logout()?;
+            }
+            drivecraft::sharecraft_auth::forget_all(&home.sharecraft_store())?;
             println!("Signed out on this machine.");
         }
         Cmd::Whoami => {
-            let auth = home.authenticator()?;
-            let Some(t) = auth.current().await else {
+            let mut any = false;
+            if let Some(auth) = home.authenticator().ok() {
+                if let Some(t) = auth.current().await {
+                    any = true;
+                    let can_write = t.can_write();
+                    let graph = GraphClient::new(auth);
+                    let (name, upn) = graph.me().await?;
+                    println!("{name} <{upn}>  access: {}", if can_write { "read and write" } else { "read only" });
+                }
+            }
+            // The device key itself is never shown.
+            for s in drivecraft::sharecraft_auth::load(&home.sharecraft_store())? {
+                any = true;
+                println!("{}  ShareCraft {}", s.person.name, s.server.as_str().trim_end_matches('/'));
+            }
+            if !any {
                 println!("Not signed in. Run: drivecraft login");
                 return Ok(false);
-            };
-            let can_write = t.can_write();
-            let graph = GraphClient::new(auth);
-            let (name, upn) = graph.me().await?;
-            println!("{name} <{upn}>  access: {}", if can_write { "read and write" } else { "read only" });
+            }
         }
-        Cmd::Connect { address, folder, mode, name, merge } => {
+        Cmd::Connect { address, folder, folder_flag, library, yes, mode, name, merge } => {
             let mode: Mode = mode.into();
+            let folder = folder.or(folder_flag);
+            if drivecraft::site::read(&address).is_ok_and(|a| a.service == drivecraft::site::Service::ShareCraft) {
+                let library = library.ok_or_else(|| {
+                    anyhow!("say which library: --library <site>/<library>. Run: drivecraft login {address}, then see the names it lists")
+                })?;
+                let server = sharecraft_server(&address)?;
+                let cwd = std::env::current_dir()?;
+                let terminal = std::io::stdin().is_terminal();
+                let ask = |l: &drivecraft::sharecraft::LibraryInfo| {
+                    ask_yes(&format!(
+                        "{}/{} is an on-demand library: {} in {} files. Copy all of it to this computer?",
+                        l.site,
+                        l.name,
+                        human_bytes(l.size),
+                        l.files
+                    ))
+                };
+                let done = home::connect_sharecraft(
+                    &home,
+                    home::ShareCraftConnect {
+                        server: &server,
+                        library: &library,
+                        folder: folder.as_deref(),
+                        parent: &cwd,
+                        mode,
+                        name: name.as_deref(),
+                        merge,
+                        yes,
+                    },
+                    terminal.then_some(&ask as &dyn Fn(&drivecraft::sharecraft::LibraryInfo) -> bool),
+                )
+                .await?;
+                let (conn, lib) = (done.connection, done.library);
+                println!("Connected '{}' [{}]", conn.name, conn.mode.as_str());
+                println!("  library: {}/{}  ({})", lib.site, lib.name, server.as_str().trim_end_matches('/'));
+                println!("  folder:  {}", conn.local_path.display());
+                if lib.read_only {
+                    println!("  This library is read-only: changes made here are kept and never sent.");
+                }
+                println!("Next: drivecraft sync {} --dry-run", conn.name);
+                return Ok(true);
+            }
+            if library.is_some() {
+                bail!("--library is for ShareCraft servers. For Microsoft 365, give the library's address and a folder.");
+            }
+            let folder = folder.ok_or_else(|| anyhow!("give the local folder to connect to"))?;
             let done = home::connect_library(
                 &home,
                 ConnectRequest {
@@ -477,22 +627,46 @@ async fn run(cli: Cli) -> Result<bool> {
             let cat = home.catalog()?;
             let conns = pick(&cat, name.as_deref())?;
             let _lock = home.sync_lock()?;
-            let auth = home.authenticator()?;
-            let can_write = auth
-                .current()
-                .await
-                .ok_or_else(|| anyhow!("not signed in. Run: drivecraft login"))?
-                .can_write();
             let log = Arc::new(RunLog::open(&home.dir)?);
             let link = drivecraft::net::active_link().describe();
             log.line(&format!("sending through {link}"));
             println!("Sending through {link}");
-            let mut graph = GraphClient::new(auth);
-            let hook_log = log.clone();
-            graph.set_event_hook(move |line| {
-                hook_log.line(line);
-                println!("  {line}");
-            });
+            // Only what the chosen connections need is signed in and built.
+            // A sign-in that cannot be used stops only the connections that need it; the
+            // others still run.
+            let mut remotes = Remotes { microsoft: None, sharecraft: vec![] };
+            let mut can_write = true;
+            for c in &conns {
+                match c.service {
+                    Service::SharePoint if remotes.microsoft.is_none() => {
+                        let built: Result<AnyRemote<Authenticator>> = async {
+                            let auth = home.authenticator()?;
+                            can_write = auth
+                                .current()
+                                .await
+                                .ok_or_else(|| anyhow!("not signed in. Run: drivecraft login"))?
+                                .can_write();
+                            let mut graph = GraphClient::new(auth);
+                            let hook_log = log.clone();
+                            graph.set_event_hook(move |line| {
+                                hook_log.line(line);
+                                println!("  {line}");
+                            });
+                            Ok(AnyRemote::Graph(graph))
+                        }
+                        .await;
+                        remotes.microsoft = Some(built.map_err(|e| format!("{e:#}")));
+                    }
+                    Service::ShareCraft => {
+                        let server = c.web_url.trim_end_matches('/').to_string();
+                        if !remotes.sharecraft.iter().any(|(s, _)| *s == server) {
+                            let built = home.sharecraft_remote(c).map(AnyRemote::ShareCraft).map_err(|e| format!("{e:#}"));
+                            remotes.sharecraft.push((server, built));
+                        }
+                    }
+                    Service::SharePoint => {}
+                }
+            }
             let opts = Options {
                 dry_run,
                 confirm_deletes,
@@ -501,17 +675,19 @@ async fn run(cli: Cli) -> Result<bool> {
                 seed_dir: (!no_seed).then(|| home.work_dir()),
                 ..Default::default()
             };
-            let mut ok = sync_once(&cat, &graph, &log, &conns, &opts, quiet, can_write).await?;
+            let mut ok = sync_once(&cat, &remotes, &log, &conns, &opts, quiet, can_write).await?;
             println!("Log: {}", log.path.display());
             if let Some(secs) = every {
-                let secs = secs.max(30);
+                // ShareCraft is asked once a minute at most (D263).
+                let floor = if conns.iter().any(|c| c.service == Service::ShareCraft) { 60 } else { 30 };
+                let secs = secs.max(floor);
                 println!("Watching. Synchronizing every {secs} seconds; press Ctrl+C to stop.");
                 loop {
                     tokio::select! {
                         _ = tokio::time::sleep(std::time::Duration::from_secs(secs)) => {}
                         _ = tokio::signal::ctrl_c() => break,
                     }
-                    ok = sync_once(&cat, &graph, &log, &conns, &opts, true, can_write).await?;
+                    ok = sync_once(&cat, &remotes, &log, &conns, &opts, true, can_write).await?;
                 }
             }
             return Ok(ok);
@@ -539,6 +715,7 @@ async fn run(cli: Cli) -> Result<bool> {
             let conn = cat
                 .connection(&name)?
                 .ok_or_else(|| anyhow!("no connection named '{name}'. Run: drivecraft list"))?;
+            home::microsoft_only(&conn)?;
             let auth = home.authenticator()?;
             let can_write = auth
                 .current()
@@ -583,6 +760,7 @@ async fn run(cli: Cli) -> Result<bool> {
             let conn = cat
                 .connection(&name)?
                 .ok_or_else(|| anyhow!("no connection named '{name}'. Run: drivecraft list"))?;
+            home::microsoft_only(&conn)?;
             if probe {
                 let auth = home.authenticator()?;
                 auth.current().await.ok_or_else(|| anyhow!("not signed in. Run: drivecraft login"))?;
@@ -650,7 +828,15 @@ async fn run(cli: Cli) -> Result<bool> {
             for c in pick(&cat, name.as_deref())? {
                 let n = cat.counts(c.id)?;
                 println!("{} [{}]", c.name, c.mode.as_str());
-                println!("  library: {}", c.web_url);
+                println!(
+                    "  library: {}{}",
+                    c.web_url,
+                    if c.service == Service::ShareCraft {
+                        if c.read_only { "  (ShareCraft, read-only)" } else { "  (ShareCraft)" }
+                    } else {
+                        ""
+                    }
+                );
                 println!("  folder:  {}", c.local_path.display());
                 println!(
                     "  on the server: {} files in {} folders, {}",
@@ -744,7 +930,12 @@ async fn run(cli: Cli) -> Result<bool> {
         Cmd::Disconnect { name } => {
             let cat = home.catalog()?;
             let c = cat.connection(&name)?.ok_or_else(|| anyhow!("no connection named '{name}'"))?;
-            drivecraft::explorer::turn_off(&c)?;
+            if c.service == Service::ShareCraft {
+                // Never shown in File Explorer by a Microsoft-only feature; tidy up if it was.
+                let _ = drivecraft::explorer::turn_off(&c);
+            } else {
+                drivecraft::explorer::turn_off(&c)?;
+            }
             cat.remove_connection(c.id)?;
             println!("Disconnected '{}'. The files in {} were left as they are.", c.name, c.local_path.display());
         }
@@ -774,8 +965,23 @@ async fn run(cli: Cli) -> Result<bool> {
         }
         Cmd::Checkouts { name } => {
             let cat = home.catalog()?;
+            let picked = pick(&cat, name.as_deref())?;
+            let named = name.is_some();
+            // Naming a ShareCraft library is refused; asking about all of them skips those.
+            let picked: Vec<Connection> = picked
+                .into_iter()
+                .filter_map(|c| match home::microsoft_only(&c) {
+                    Ok(()) => Some(Ok(c)),
+                    Err(e) if named => Some(Err(e)),
+                    Err(_) => None,
+                })
+                .collect::<Result<_>>()?;
+            if picked.is_empty() {
+                println!("No Microsoft 365 libraries are connected.");
+                return Ok(true);
+            }
             let graph = home.graph()?;
-            for c in pick(&cat, name.as_deref())? {
+            for c in picked {
                 if let Err(e) = drivecraft::checkouts::refresh(&cat, &graph, &c).await {
                     println!("{}: could not ask the server ({e:#}); showing what was last known", c.name);
                 }
@@ -814,6 +1020,7 @@ async fn run(cli: Cli) -> Result<bool> {
         Cmd::RecycleBin { name, restore, whole_site, find } => {
             let cat = home.catalog()?;
             let c = cat.connection(&name)?.ok_or_else(|| anyhow!("no connection named '{name}'. Run: drivecraft list"))?;
+            home::microsoft_only(&c)?;
             let graph = home.graph()?;
             let site = graph.site_of(&c.drive_id).await?;
             if !restore.is_empty() {

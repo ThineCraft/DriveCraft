@@ -5,13 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="How to build and try the DriveCraft prototype against a SharePoint document library.">
   <title>DriveCraft — Getting started</title>
+  <style>
+    ul.banded > li:nth-child(even) { background: #f0f0f0; }
+  </style>
 </head>
 <body data-project="DriveCraft" data-status="prototype">
   <main>
     <header>
       <p>ThineCraft project guide</p>
       <h1>DriveCraft: getting started</h1>
-      <p><strong>Status:</strong> Early prototype. The core passes its automated tests against a stand-in server, and the command line and the desktop app have each had a manual trial against a small SharePoint Online test library (two-way sync between two folders, including a conflict). It has not been tried on a large or heavily used library. Treat first runs as a trial and follow the order below.</p>
+      <p><strong>Status:</strong> Early prototype. The core passes its automated tests against a stand-in server, and the command line and the desktop app have each had a manual trial against a small SharePoint Online test library (two-way sync between two folders, including a conflict). It has not been tried on a large or heavily used library. Treat first runs as a trial and follow the order below. ShareCraft libraries can also be connected; the command line has had a trial against a real local ShareCraft server (see <a href="#sharecraft">ShareCraft libraries</a> for what was and was not tried).</p>
       <p><a href="scope.html">Project scope</a></p>
     </header>
 
@@ -180,6 +183,47 @@ drivecraft permissions NAME --refresh</code></pre>
         <li>The theme switch at the bottom right chooses System, Light or Dark. Each theme is a set of named colours in <code>app/ui/styles.css</code>, so further themes can be added as another set.</li>
       </ul>
       <p>The interface is built with Tauri: the core is Rust and the screens are HTML in <code>app/ui</code>. Opening <code>app/ui/index.html</code> in a browser shows the interface with sample data, for design work.</p>
+    </section>
+
+    <section id="sharecraft">
+      <h2>ShareCraft libraries</h2>
+      <p>DriveCraft also syncs libraries on a ShareCraft server. Signing in needs no app registration.</p>
+      <h3>In the desktop app</h3>
+      <ol>
+        <li>Open the account menu (top right) and choose <strong>Sign in to another service</strong>. Type the server's address, such as <code>share.example.org</code>, and sign in. The sign-in opens in your browser.</li>
+        <li>Choose <strong>Connect a library</strong>, type the server's address and choose <strong>Show libraries</strong>.</li>
+        <li>Choose a library from the list, give a local folder and choose Connect. An on-demand library shows its size and asks before anything is copied.</li>
+      </ol>
+      <h3>From the command line</h3>
+      <pre><code>drivecraft login https://share.example.org
+drivecraft connect https://share.example.org --library "SITE/LIBRARY" --folder C:\DriveCraft\Library
+drivecraft sync NAME --dry-run</code></pre>
+      <ul class="banded">
+        <li><code>login</code> opens the browser to sign in. <code>drivecraft whoami</code> lists the sign-ins, and <code>drivecraft logout https://share.example.org</code> forgets one on this computer.</li>
+        <li><code>--library</code> takes <code>site/library</code> as the server lists it. If two libraries have the same site and name, give the library's id instead.</li>
+        <li><code>--folder</code> is optional. Without it, DriveCraft makes a folder named for the library in the current folder.</li>
+        <li><code>--yes</code> agrees to copy an on-demand library without asking. Without it the command asks in the terminal, and stops if there is no terminal.</li>
+        <li>The connection is Archive (download only) unless you add <code>--mode sync</code>. NAME is the connection name the command prints.</li>
+      </ul>
+      <h3>What works</h3>
+      <ul class="banded">
+        <li>Signs in through the browser; the device key stays on this computer.</li>
+        <li>Libraries go through ShareCraft's server, which keeps any source keys; DriveCraft never holds them. File-share and S3 libraries have not yet been tried by hand.</li>
+        <li>Read-only libraries are only downloaded. On-demand libraries ask first.</li>
+        <li>A change is held while ShareCraft reports the file being edited, and sent once it is not.</li>
+        <li>Lost access keeps changed local files and lists them under Problems.</li>
+        <li>A library that disappears from ShareCraft keeps its local files.</li>
+        <li>The server is checked once a minute.</li>
+      </ul>
+      <h3>What has been tried</h3>
+      <p>On 17 December 2026 the command line was tried against a real local ShareCraft server with an ordinary ShareCraft library, from two DriveCraft copies.</p>
+      <ul class="banded">
+        <li>Worked: sign-in through the Allow page, uploads, downloads, and edits both ways.</li>
+        <li>Worked: a conflict (both versions kept, the PC's as "(local copy)"), and rename and delete both ways.</li>
+        <li>Worked: Remove computer in ShareCraft. The next run stopped with "signed out" and deleted nothing.</li>
+        <li>Not yet tried by hand: file-share and S3 libraries, live editing in GridCraft, and the desktop app.</li>
+      </ul>
+      <p>Not available for ShareCraft libraries yet: check-out, the recycle bin, seeds, the metadata panel, the permissions view and Sync takeover. Empty (zero-byte) files cannot be uploaded to ShareCraft yet. Signing out here does not remove the computer from ShareCraft; remove it on the Computers page there.</p>
     </section>
 
     <section id="other">

@@ -65,7 +65,9 @@
           <div class="menu-head small" id="menu-account"></div>
           <button role="menuitem" id="menu-access"></button>
           <button role="menuitem" id="menu-setup">App registration…</button>
-          <button role="menuitem" id="menu-signout">Sign out</button>
+          <button role="menuitem" id="menu-signout">Sign out of Microsoft 365</button>
+          <div id="menu-sharecraft"></div>
+          <button role="menuitem" id="menu-addservice">Sign in to another service…</button>
         </div>
       </div>
       <button class="iconbtn" id="win-min" aria-label="Minimize to the tray" title="Minimize to the tray" hidden><svg class="ic"><use href="#i-min"/></svg></button>
@@ -107,7 +109,7 @@
         </label>
         <p class="muted small hint">Your Microsoft 365 administrator registers DriveCraft once for the organization and gives you this ID. <button type="button" class="textlink" id="signin-guide" title="Opens drive.thinecraft.io/setup.html in your browser">How to register DriveCraft <span aria-hidden="true">↗</span></button></p>
       </div>
-      <p class="banner small" id="signin-sharecraft" hidden></p>
+      <p class="banner small" id="signin-sharecraft" hidden>DriveCraft will open ShareCraft in your browser so you can allow this computer. No registration ID is needed. You can end this computer's access later from the Computers page on ShareCraft.</p>
       <div class="choice-list" id="signin-access">
         <label class="choice">
           <input type="radio" name="access" value="read" checked>
@@ -121,6 +123,7 @@
       <p class="error" id="signin-error" hidden></p>
       <p class="muted small" id="signin-wait" hidden>Waiting for you to finish signing in in your browser…</p>
       <div class="actions">
+        <button type="button" class="btn quiet" id="signin-cancel" hidden>Cancel</button>
         <button type="button" class="btn quiet" id="signin-setup">Enter the details by hand…</button>
         <button class="btn primary" id="signin-button">Sign in with your browser</button>
       </div>
@@ -151,12 +154,12 @@
       <section class="empty" id="empty" hidden>
         <svg class="ic big"><use href="#i-libraries"/></svg>
         <h1>No libraries connected yet</h1>
-        <p class="muted">Connect a SharePoint document library or your OneDrive to a folder on this computer.</p>
+        <p class="muted">Connect a SharePoint document library, your OneDrive or a ShareCraft library to a folder on this computer.</p>
         <button class="btn primary" id="empty-add"><svg class="ic"><use href="#i-plus"/></svg>Connect a library</button>
       </section>
 
       <section id="conn" hidden>
-        <div class="crumb"><svg class="ic"><use href="#i-cloud"/></svg><span>SharePoint</span><span class="sep">/</span><span id="crumb-host"></span></div>
+        <div class="crumb"><svg class="ic"><use href="#i-cloud"/></svg><span id="crumb-service">SharePoint</span><span class="sep">/</span><span id="crumb-host"></span></div>
         <div class="conn-head">
           <div>
             <h1 id="conn-name"></h1>
@@ -188,11 +191,13 @@
                     <button class="btn quiet" id="explorer-icon">Choose icon…</button>
                   </div>
                 </div>
-                <p class="muted small">Shows a status icon beside each file and adds Check out and Check in to the right-click menu. The name and icon are for this computer only.</p>
+                <p class="muted small" id="explorer-note">Shows a status icon beside each file and adds Check out and Check in to the right-click menu. The name and icon are for this computer only.</p>
               </div>
-              <div class="pop-title">Other computers</div>
-              <button class="btn quiet" id="seed-publish">Publish a seed</button>
-              <p class="muted small">Stores a snapshot of this library's file list in the library, so other computers start from it instead of scanning everything.</p>
+              <div id="seed-box">
+                <div class="pop-title">Other computers</div>
+                <button class="btn quiet" id="seed-publish">Publish a seed</button>
+                <p class="muted small">Stores a snapshot of this library's file list in the library, so other computers start from it instead of scanning everything.</p>
+              </div>
               <button class="danger" id="conn-disconnect">Disconnect this library</button>
             </div>
           </div>
@@ -215,9 +220,9 @@
           <button class="end" id="conn-library" title="Open the library in your browser">
             <span class="tile blue"><svg class="ic"><use href="#i-cloud"/></svg></span>
             <span class="end-text">
-              <span class="eyebrow blue">SharePoint</span>
+              <span class="eyebrow blue" id="flow-remote-service">SharePoint</span>
               <span class="end-name" id="flow-remote-name"></span>
-              <span class="muted small">Work account</span>
+              <span class="muted small" id="flow-remote-sub">Work account</span>
             </span>
           </button>
         </div>
@@ -314,7 +319,7 @@
 
   <footer class="statusbar" data-tauri-drag-region>
     <span class="status-left">
-      <span class="signed" id="statusbar-signin" hidden><span class="dot ok"></span>Signed in to Microsoft 365</span>
+      <span class="signed" id="statusbar-signin" hidden><span class="dot ok"></span><span id="statusbar-text">Signed in to Microsoft 365</span></span>
       <span class="netwrap" id="net-wrap" hidden>
         <button class="netbtn" id="net-button" aria-haspopup="menu" aria-expanded="false">
           <svg class="ic"><use href="#i-network"/></svg><span id="net-label"></span>
@@ -357,9 +362,16 @@
           <input id="add-address" required spellcheck="false" autocomplete="off" placeholder="https://yourcompany.sharepoint.com/sites/Team/Shared Documents">
           <button type="button" class="btn quiet" id="add-check">Check</button>
         </div>
-        <span class="muted small">Open the library in your browser and copy the address. Or type <code>onedrive</code> for your own OneDrive.</span>
+        <span class="muted small">Open the library in your browser and copy the address. Or type <code>onedrive</code> for your own OneDrive. For ShareCraft, type the server's address, such as <code>contoso.sharecraft.io</code>, then press Check to see its libraries.</span>
       </label>
       <p class="small ok-text" id="add-found" hidden></p>
+      <div id="add-signin" hidden>
+        <p class="banner small"><span id="add-signin-text"></span><button type="button" class="btn quiet" id="add-signin-button">Sign in to ShareCraft</button></p>
+      </div>
+      <fieldset id="add-libraries" hidden>
+        <legend>Library</legend>
+        <div class="libpick" id="add-lib-list" role="radiogroup" aria-label="Libraries on this server"></div>
+      </fieldset>
 
       <label>Folder on this computer
         <div class="with-button">
@@ -377,7 +389,7 @@
         <legend>Mode</legend>
         <label class="choice"><input type="radio" name="add-mode" value="archive" checked><span><strong>Archive</strong><br><span class="muted">Download only. Nothing in the library is ever changed.</span></span></label>
         <label class="choice"><input type="radio" name="add-mode" value="sync"><span><strong>Sync</strong><br><span class="muted">Two-way. Changes here go to the library and changes there come here.</span></span></label>
-        <label class="choice"><input type="radio" name="add-mode" value="ingest"><span><strong>Ingest</strong><br><span class="muted">Upload an existing folder into the library. The folder is only read, never changed.</span></span></label>
+        <label class="choice" id="add-ingest"><input type="radio" name="add-mode" value="ingest"><span><strong>Ingest</strong><br><span class="muted">Upload an existing folder into the library. The folder is only read, never changed.</span></span></label>
       </fieldset>
       <label class="check" id="add-merge-wrap" hidden><input type="checkbox" id="add-merge"> The folder already has files; upload the ones that are not in the library</label>
       <p class="banner warn small" id="add-readonly" hidden>You are signed in read-only. You can connect now, but you will need to sign in with write access before this mode can run.</p>

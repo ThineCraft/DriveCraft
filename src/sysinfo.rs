@@ -48,6 +48,17 @@ pub fn peak_memory_bytes() -> Option<u64> {
     None
 }
 
+/// This computer's name, as the person knows it. Used to name the computer on the
+/// ShareCraft Computers page. Falls back to a generic name.
+pub fn computer_name() -> String {
+    ["COMPUTERNAME", "HOSTNAME", "HOST"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .map(|v| v.trim().chars().take(100).collect::<String>())
+        .find(|v| !v.is_empty())
+        .unwrap_or_else(|| "This computer".to_string())
+}
+
 pub fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
     let mut v = n as f64;

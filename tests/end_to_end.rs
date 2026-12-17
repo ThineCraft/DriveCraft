@@ -174,7 +174,7 @@ async fn archive_then_two_way_sync_over_http() {
         .await;
     let graph = GraphClient::with_base(StaticToken("TOKEN".into()), &server.uri());
     let cat = Catalog::open(&dir.path().join("catalog.db")).unwrap();
-    cat.add_connection("lib", "D", "https://contoso.sharepoint.com/sites/T/Docs", &local, Mode::Archive)
+    cat.add_connection("lib", "D", "https://contoso.sharepoint.com/sites/T/Docs", &local, Mode::Archive, drivecraft::site::Service::SharePoint, drivecraft::remote::HashKind::QuickXor)
         .unwrap();
 
     // Archive: download everything, change nothing.
