@@ -321,20 +321,23 @@ fn net_since(now: NetStats, before: NetStats) -> NetStats {
 
 /// The servers a run talks to: Microsoft 365 through one client, and each ShareCraft
 /// server it needs with this computer's key for it.
+/// A client that could not be made (not signed in, a sign-in that cannot be read) keeps
+/// the reason, which is then said for each connection that needed it.
 struct Remotes {
-    microsoft: Option<AnyRemote<Authenticator>>,
-    sharecraft: Vec<(String, AnyRemote<Authenticator>)>,
+    microsoft: Option<Result<AnyRemote<Authenticator>, String>>,
+    sharecraft: Vec<(String, Result<AnyRemote<Authenticator>, String>)>,
 }
 
 impl Remotes {
-    fn of(&self, conn: &Connection) -> &AnyRemote<Authenticator> {
-        match conn.service {
-            Service::SharePoint => self.microsoft.as_ref().expect("a Microsoft client was made"),
+    fn of(&self, conn: &Connection) -> Result<&AnyRemote<Authenticator>, &str> {
+        let made = match conn.service {
+            Service::SharePoint => self.microsoft.as_ref().expect("a Microsoft client was tried"),
             Service::ShareCraft => {
                 let server = conn.web_url.trim_end_matches('/');
-                &self.sharecraft.iter().find(|(s, _)| s == server).expect("a ShareCraft client was made").1
+                &self.sharecraft.iter().find(|(s, _)| s == server).expect("a ShareCraft client was tried").1
             }
-        }
+        };
+        made.as_ref().map_err(|e| e.as_str())
     }
 }
 
@@ -354,7 +357,17 @@ async fn sync_once(
     };
     for conn in conns {
         let conn = cat.connection_by_id(conn.id)?;
-        let remote = remotes.of(&conn);
+        let remote = match remotes.of(&conn) {
+            Ok(r) => r,
+            Err(why) => {
+                say(&format!("{}: stopped: {why}", conn.name));
+                if !opts.dry_run {
+                    let _ = cat.record_stopped(conn.id, why, drivecraft::problems::unix_now());
+                }
+                ok = false;
+                continue;
+            }
+        };
         // The Microsoft sign-in may be read-only; a ShareCraft library says for itself.
         if conn.service == Service::SharePoint && conn.mode != Mode::Archive && !can_write && !opts.dry_run {
             say(&format!(
@@ -619,29 +632,36 @@ async fn run(cli: Cli) -> Result<bool> {
             log.line(&format!("sending through {link}"));
             println!("Sending through {link}");
             // Only what the chosen connections need is signed in and built.
+            // A sign-in that cannot be used stops only the connections that need it; the
+            // others still run.
             let mut remotes = Remotes { microsoft: None, sharecraft: vec![] };
             let mut can_write = true;
             for c in &conns {
                 match c.service {
                     Service::SharePoint if remotes.microsoft.is_none() => {
-                        let auth = home.authenticator()?;
-                        can_write = auth
-                            .current()
-                            .await
-                            .ok_or_else(|| anyhow!("not signed in. Run: drivecraft login"))?
-                            .can_write();
-                        let mut graph = GraphClient::new(auth);
-                        let hook_log = log.clone();
-                        graph.set_event_hook(move |line| {
-                            hook_log.line(line);
-                            println!("  {line}");
-                        });
-                        remotes.microsoft = Some(AnyRemote::Graph(graph));
+                        let built: Result<AnyRemote<Authenticator>> = async {
+                            let auth = home.authenticator()?;
+                            can_write = auth
+                                .current()
+                                .await
+                                .ok_or_else(|| anyhow!("not signed in. Run: drivecraft login"))?
+                                .can_write();
+                            let mut graph = GraphClient::new(auth);
+                            let hook_log = log.clone();
+                            graph.set_event_hook(move |line| {
+                                hook_log.line(line);
+                                println!("  {line}");
+                            });
+                            Ok(AnyRemote::Graph(graph))
+                        }
+                        .await;
+                        remotes.microsoft = Some(built.map_err(|e| format!("{e:#}")));
                     }
                     Service::ShareCraft => {
                         let server = c.web_url.trim_end_matches('/').to_string();
                         if !remotes.sharecraft.iter().any(|(s, _)| *s == server) {
-                            remotes.sharecraft.push((server, AnyRemote::ShareCraft(home.sharecraft_remote(c)?)));
+                            let built = home.sharecraft_remote(c).map(AnyRemote::ShareCraft).map_err(|e| format!("{e:#}"));
+                            remotes.sharecraft.push((server, built));
                         }
                     }
                     Service::SharePoint => {}

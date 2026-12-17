@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::sharecraft_standin::{FakeShareCraft, KEY};
+use common::sharecraft_standin::{FakeShareCraft, KEY, LIBRARY};
 use drivecraft::catalog::{Catalog, Mode};
 use drivecraft::remote::{HashKind, Identity};
 use drivecraft::sharecraft_auth::{save, ShareCraftSignIn};
@@ -219,4 +219,42 @@ async fn microsoft_only_commands_refuse_sharecraft() {
     assert_eq!(code, 0, "{out}\n{err}");
     let (code, out, err) = pc.run(&["problems", "docs"]);
     assert_eq!(code, 0, "{out}\n{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bare_sync_continues_past_a_missing_sharecraft_sign_in() {
+    let good = FakeShareCraft::start().await;
+    good.put("a.txt", b"alpha");
+    let signed_out = FakeShareCraft::start().await;
+    let pc = Pc::signed_in_to(&good);
+
+    // "aaa" sorts before "zzz": the connection with no sign-in is met first, and a
+    // Microsoft connection with no sign-in either is in the list too.
+    let (a, z, m) = (pc.folder("a"), pc.folder("z"), pc.folder("m"));
+    for f in [&a, &z, &m] {
+        std::fs::create_dir_all(f).unwrap();
+    }
+    let cat = pc.catalog();
+    cat.add_connection("aaa", ID2, signed_out.server.uri().trim_end_matches('/'), &a, Mode::Archive, Service::ShareCraft, HashKind::Sha256)
+        .unwrap();
+    cat.add_connection("mmm", "drive", "https://contoso.sharepoint.com/sites/Team/Docs", &m, Mode::Archive, Service::SharePoint, HashKind::QuickXor)
+        .unwrap();
+    cat.add_connection("zzz", LIBRARY, good.server.uri().trim_end_matches('/'), &z, Mode::Archive, Service::ShareCraft, HashKind::Sha256)
+        .unwrap();
+    drop(cat);
+
+    let (code, out, err) = pc.run(&["sync", "--no-seed"]);
+    assert_eq!(code, 1, "one or more connections stopped: {out}\n{err}");
+    assert!(out.contains("aaa: stopped: Not signed in to"), "{out}");
+    assert!(out.contains("Run: drivecraft login"), "{out}");
+    assert!(out.contains("mmm: stopped:"), "{out}");
+    assert!(out.contains("zzz"), "{out}\n{err}");
+    assert_eq!(std::fs::read_to_string(z.join("a.txt")).unwrap(), "alpha", "the signed-in library still synchronized: {out}\n{err}");
+    let stopped = pc.catalog().problems(pc.catalog().connection("aaa").unwrap().unwrap().id).unwrap();
+    assert!(!stopped.is_empty(), "the stop is recorded like any other");
+
+    // Named explicitly, the connection without a sign-in still fails.
+    let (code, out, _) = pc.run(&["sync", "aaa", "--no-seed"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("aaa: stopped:"), "{out}");
 }
