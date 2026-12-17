@@ -29,7 +29,7 @@ pub struct ServerInfo {
 }
 
 /// One document library the person can open.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct LibraryInfo {
     pub id: String,
     pub site: String,

@@ -225,7 +225,7 @@ fn server_of(conn: &Connection) -> &str {
 
 impl Home {
     /// The saved sign-in for a ShareCraft server.
-    fn sharecraft_signin(&self, server: &str) -> Result<crate::sharecraft_auth::ShareCraftSignIn> {
+    pub fn sharecraft_signin(&self, server: &str) -> Result<crate::sharecraft_auth::ShareCraftSignIn> {
         let server = server.trim_end_matches('/');
         crate::sharecraft_auth::load(&self.sharecraft_store())?
             .into_iter()

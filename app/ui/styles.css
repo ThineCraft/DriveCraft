@@ -535,3 +535,20 @@ dialog::backdrop { background: #050c1499; backdrop-filter: blur(7px); -webkit-ba
 .hint { margin: .35rem 0 0; line-height: 1.45; }
 #signin-sharecraft { display: block; }
 #signin-sharecraft[hidden] { display: none; }
+
+/* The ShareCraft library picker: libraries grouped by site, rows banded so a long
+   list stays readable. */
+.libpick { max-height: 30vh; overflow: auto; border: 1px solid var(--line); border-radius: 12px; }
+.libsite { margin: 0; padding: .45rem .8rem; font-size: .8rem; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); background: var(--field); position: sticky; top: 0; }
+.librow { display: grid; grid-template-columns: auto 1fr auto; gap: .2rem .7rem; align-items: baseline; padding: .5rem .8rem; cursor: pointer; font-weight: 400; margin: 0; }
+.libpick .librow:nth-of-type(even) { background: color-mix(in srgb, var(--text) 5%, transparent); }
+.libpick .librow:nth-of-type(odd) { background: transparent; }
+.librow:has(input:checked) { background: color-mix(in srgb, var(--blue) 14%, transparent) !important; }
+.librow .libname { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.librow .libmeta { color: var(--muted); font-size: .84rem; white-space: nowrap; text-align: right; }
+.librow .libtags { grid-column: 2 / 4; display: flex; gap: .4rem; flex-wrap: wrap; }
+.librow .libtags:empty { display: none; }
+#add-signin .banner { margin-top: .6rem; }
+#menu-sharecraft { display: flex; flex-direction: column; }
+#menu-sharecraft > button { text-align: left; padding: .55rem .7rem; border-radius: 9px; }
+#menu-sharecraft > button:hover { background: var(--bed-2); }

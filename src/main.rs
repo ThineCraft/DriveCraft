@@ -444,15 +444,7 @@ fn ask_yes(question: &str) -> bool {
 /// The address typed for a ShareCraft server, as a web address. `https` unless the
 /// person typed `http://` (for a server on their own network).
 fn sharecraft_server(typed: &str) -> Result<url::Url> {
-    let t = typed.trim();
-    if drivecraft::site::read(t)?.service != drivecraft::site::Service::ShareCraft {
-        bail!("{t} is a Microsoft 365 address. Run: drivecraft login");
-    }
-    let full = if t.contains("://") { t.to_string() } else { format!("https://{t}") };
-    let mut u = url::Url::parse(&full)?;
-    u.set_query(None);
-    u.set_fragment(None);
-    Ok(u)
+    drivecraft::site::sharecraft_server(typed)
 }
 
 async fn run(cli: Cli) -> Result<bool> {

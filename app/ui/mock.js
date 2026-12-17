@@ -1,6 +1,8 @@
 // A stand-in for the DriveCraft core, used only when this page is opened in an
 // ordinary browser for design work. Inside the app, window.__TAURI__ exists and this
 // file does nothing. Add ?view=setup, ?view=signin or ?view=empty to see those screens.
+// The mock also has a ShareCraft server, contoso.sharecraft.io, with two sites; type it in
+// the Connect a library box or on the sign-in screen (?view=signin).
 "use strict";
 
 (function () {
@@ -15,7 +17,9 @@
     version: "0.1.2",
     data_dir: "C:\\Users\\you\\AppData\\Local\\ThineCraft\\DriveCraft\\data",
     setup: view === "setup" ? null : { client_id: "a8a192b4-0000-0000-0000-000000000000", tenant: "organizations" },
-    signed_in: view !== "setup" && view !== "signin",
+    microsoft_signed_in: view !== "setup" && view !== "signin",
+    // The ShareCraft servers this computer is signed in to (never their keys).
+    sharecraft: view === "main" ? [{ server: "https://contoso.sharecraft.io", name: "Alex Morgan" }] : [],
     can_write: true,
     is_windows: true,
     long_paths: false,
@@ -28,10 +32,19 @@
       { name: "Documents", mode: "ingest", folder: "C:\\Users\\shawn\\OneDrive\\Documents", folder_exists: true, library_url: "https://contoso.sharepoint.com/Shared%20Documents", remote_files: 1871, remote_folders: 209, remote_bytes: 83990000, local_items: 1864, pending: 0, first_scan: "complete", last_sync: now - 120, syncing: false },
       { name: "Northwind", mode: "sync", folder: "C:\\Work\\Northwind", folder_exists: true, library_url: "https://contoso.sharepoint.com/sites/Northwind/Shared%20Documents", remote_files: 184302, remote_folders: 9120, remote_bytes: 412_000_000_000, local_items: 193422, pending: 0, first_scan: "complete", last_sync: now - 240, syncing: false },
       { name: "Board Archive", mode: "archive", folder: "D:\\Archive\\Board", folder_exists: true, library_url: "https://contoso.sharepoint.com/sites/Board/Papers", remote_files: 5210, remote_folders: 310, remote_bytes: 18_400_000_000, local_items: 5520, pending: 0, first_scan: "complete", last_sync: now - 7200, syncing: false },
+      { name: "Field Notes", service: "sharecraft", read_only: true, mode: "sync", folder: "C:\\Work\\ShareCraft\\Field Notes", folder_exists: true, library_url: "https://contoso.sharecraft.io", remote_files: 642, remote_folders: 38, remote_bytes: 1_900_000_000, local_items: 650, pending: 0, first_scan: "complete", last_sync: now - 300, syncing: false },
       { name: "File server migration", mode: "ingest", folder: "\\\\fileserver\\projects", folder_exists: true, library_url: "https://contoso.sharepoint.com/sites/Projects/Documents", remote_files: 0, remote_folders: 0, remote_bytes: 0, local_items: 0, pending: 0, first_scan: "not started", last_sync: null, syncing: false },
     ],
   };
   const problems = {
+    // The four kinds ShareCraft adds, with the texts the engine records (src/problems.rs and
+    // src/engine.rs). "offline" is the server's own reason for an unavailable file.
+    "Field Notes": [
+      { kind: "no_access", level: "warn", lasting: true, path: "Surveys/Site 14 notes.docx", message: "You no longer have access to this file in the library. Your changes are kept here.", first_seen: now - 90000, last_seen: now - 90000 },
+      { kind: "being_edited", level: "warn", lasting: false, path: "Plans/Launch plan.pptx", message: "Being edited in ShareCraft. Your change will be sent when the editing ends.", first_seen: now - 1800, last_seen: now - 300 },
+      { kind: "unavailable", level: "warn", lasting: false, path: "Photos/Harbour.jpg", message: "offline", first_seen: now - 3600, last_seen: now - 300 },
+      { kind: "read_only", level: "warn", lasting: false, path: "Reports/Q3 summary.xlsx", message: "This library is read-only. Your change is kept here and was not sent.", first_seen: now - 7200, last_seen: now - 300 },
+    ],
     Northwind: [
       { kind: "failed", level: "bad", lasting: false, path: "Finance/FY27/Budget model.xlsx", message: "the file is open in another program", first_seen: now - 5400, last_seen: now - 240 },
       { kind: "copy_kept", level: "warn", lasting: true, path: "Policies/Travel.docx", message: "Different here and in the library. The library's version is in its place; yours was kept as \"Travel (local copy).docx\".", first_seen: now - 86400, last_seen: now - 86400 },
@@ -72,7 +85,10 @@
   const handlers = {
     async get_state() {
       const s = JSON.parse(JSON.stringify(data));
+      s.signed_in = s.microsoft_signed_in || s.sharecraft.length > 0;
       for (const c of s.connections) {
+        c.service = c.service || "microsoft";
+        c.read_only = !!c.read_only;
         c.problems = tallyOf(c.name);
         const co = checkouts[c.name] || [];
         c.checked_out = { total: co.length, mine: co.filter((f) => f.mine).length };
@@ -147,8 +163,8 @@
       return { done: enabled ? c.local_items : 0, failed: 0 };
     },
     async save_icon({ key }) { return `C:\\Users\\you\\AppData\\Local\\ThineCraft\\DriveCraft\\data\\icons\\${key}.ico`; },
-    async whoami() { return data.signed_in ? Object.assign({}, who, { can_write: data.can_write }) : null; },
-    async save_setup({ clientId, tenant }) { data.setup = { client_id: clientId, tenant: tenant || "organizations" }; data.signed_in = false; },
+    async whoami() { return data.microsoft_signed_in ? Object.assign({}, who, { can_write: data.can_write }) : null; },
+    async save_setup({ clientId, tenant }) { data.setup = { client_id: clientId, tenant: tenant || "organizations" }; data.microsoft_signed_in = false; },
     // The same rules as src/site.rs, roughly, for the design preview.
     async check_address({ address }) {
       let host = address.trim().replace(/^https?:\/\//i, "").split(/[/?#]/)[0].split(":")[0].toLowerCase().replace(/\.$/, "");
@@ -162,7 +178,13 @@
     async sign_in_at({ address, clientId, readOnly }) {
       if (address.trim()) {
         const at = await this.check_address({ address });
-        if (at.service === "sharecraft") throw `the address ${at.host} looks like a ShareCraft site. Signing in to ShareCraft is not available yet: DriveCraft will connect to ShareCraft once ShareCraft's sync connection is built.`;
+        if (at.service === "sharecraft") {
+          // ShareCraft: the browser allows this computer; no registration ID.
+          if (at.host !== "contoso.sharecraft.io") throw `could not reach a ShareCraft server at https://${at.host}/: error sending request`;
+          await wait(900);
+          if (!data.sharecraft.some((s) => s.server === `https://${at.host}`)) data.sharecraft.push({ server: `https://${at.host}`, name: "Alex Morgan" });
+          return { name: "Alex Morgan", account: `https://${at.host}`, can_write: true };
+        }
         const id = clientId.trim() || (data.setup && data.setup.client_id);
         if (!id) throw "type the DriveCraft registration ID your administrator gave you. See https://drive.thinecraft.io/setup.html for how to register DriveCraft.";
         await wait(500);
@@ -170,17 +192,36 @@
       } else if (!data.setup) throw "type your organization's address, such as contoso.sharepoint.com";
       return this.login({ readOnly });
     },
-    async login({ readOnly }) { await wait(900); data.signed_in = true; data.can_write = !readOnly; return Object.assign({}, who, { can_write: data.can_write }); },
-    async logout() { data.signed_in = false; },
+    async login({ readOnly }) { await wait(900); data.microsoft_signed_in = true; data.can_write = !readOnly; return Object.assign({}, who, { can_write: data.can_write }); },
+    async logout() { data.microsoft_signed_in = false; },
+    async sharecraft_sign_out({ server }) { data.sharecraft = data.sharecraft.filter((s) => s.server !== server.replace(/\/+$/, "")); },
+    // Two sites; "Documents" is on both, one of them on demand; "Field Notes" is read-only.
+    async sharecraft_libraries({ server }) {
+      await wait(500);
+      const base = (/^https?:\/\//.test(server.trim()) ? server.trim() : `https://${server.trim()}`).replace(/\/+$/, "");
+      if (!data.sharecraft.some((s) => s.server === base)) throw `Not signed in to ${base}. Run: drivecraft login ${base}`;
+      return [
+        { id: "L-ops-docs", site: "Operations", name: "Documents", kind: "sharecraft", read_only: false, on_demand: false, size: 2_400_000_000, files: 5120 },
+        { id: "L-ops-field", site: "Operations", name: "Field Notes", kind: "github", read_only: true, on_demand: false, size: 1_900_000_000, files: 642 },
+        { id: "L-mkt-docs", site: "Marketing", name: "Documents", kind: "s3", read_only: false, on_demand: true, size: 86_000_000_000, files: 41200 },
+        { id: "L-mkt-brand", site: "Marketing", name: "Brand Assets", kind: "share", read_only: false, on_demand: false, size: 640_000_000, files: 880 },
+      ];
+    },
     async pick_folder() { return "C:\\Work\\Finance"; },
     async check_library({ address }) {
       await wait(400);
       if (!address.startsWith("https://") && address !== "onedrive") throw "not a web address: the library address must start with https://";
       return { name: "Documents", url: "https://contoso.sharepoint.com/sites/Finance/Shared%20Documents" };
     },
-    async connect({ folder, mode, name }) {
+    async connect({ address, folder, mode, name, library, yes }) {
       await wait(500);
       const n = name || folder.split(/[\\/]/).filter(Boolean).pop();
+      if (library) {
+        const lib = (await this.sharecraft_libraries({ server: address })).find((l) => l.id === library);
+        if (lib.on_demand && !yes) throw `${lib.site}/${lib.name} is an on-demand library: DriveCraft would copy all of it to this computer. Run again with --yes to connect it.`;
+        data.connections.push({ name: n, service: "sharecraft", read_only: lib.read_only, mode, folder, folder_exists: false, library_url: "https://contoso.sharecraft.io", remote_files: 0, remote_folders: 0, remote_bytes: 0, local_items: 0, pending: 0, first_scan: "not started", last_sync: null, syncing: false });
+        return n;
+      }
       data.connections.push({ name: n, mode, folder, folder_exists: false, library_url: "https://contoso.sharepoint.com/sites/Finance/Shared%20Documents", remote_files: 0, remote_folders: 0, remote_bytes: 0, local_items: 0, pending: 0, first_scan: "not started", last_sync: null, syncing: false });
       return n;
     },

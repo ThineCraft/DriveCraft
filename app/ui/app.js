@@ -11,6 +11,7 @@ let state = null;
 let identity = null;
 let selected = null;
 let editingSetup = false;
+let addingService = false; // signed in already, and signing in to another service
 let busyName = null;
 const logs = {};
 const results = {};
@@ -83,7 +84,16 @@ const PROBLEM_KINDS = {
   held: ["Deletions waiting for you", "Put the files back, or synchronize and use \u201cDelete them from the library\u201d."],
   kept: ["Deleted in the library, kept here", "Someone deleted these in the library, but your copy holds changes. Delete it here, or move it somewhere else to keep it."],
   long_path: ["Long paths", "These synchronize normally. Some programs cannot open a path this long; shorten a folder name if that gets in your way."],
+  no_access: ["Access to the file was lost", "You can no longer open these files in the library. The copies here have changes, so they were kept; they are no longer synchronized. Dismiss a notice once you have dealt with the file."],
+  being_edited: ["Being edited in ShareCraft", "Someone is editing these files live in ShareCraft. Your changes wait here and are sent when the editing ends."],
+  unavailable: ["Not available in the library", "The library cannot hand these files over at the moment. Any copy already here is kept, and they are tried again on the next run."],
+  read_only: ["Changes in a read-only library", "Nothing is sent to a read-only library. Your changes are kept here until you move or undo them."],
 };
+
+// The host of a ShareCraft server's address, for naming it in the interface.
+function serverHost(url) {
+  try { return new URL(url).hostname; } catch (e) { return String(url).replace(/^https?:\/\//, "").replace(/\/+$/, ""); }
+}
 
 function tally(c) {
   return c.problems || { bad: 0, warn: 0, notice: 0 };
@@ -175,10 +185,11 @@ async function refresh() {
     return;
   }
   $("version").textContent = state.version;
-  if (state.signed_in && !identity) {
+  if (state.microsoft_signed_in && !identity) {
     invoke("whoami").then((who) => { identity = who; renderAccount(); }).catch(() => {});
   }
-  if (!state.signed_in) identity = null;
+  if (!state.microsoft_signed_in) identity = null;
+  if (!state.signed_in) addingService = false;
   render();
 }
 
@@ -188,7 +199,7 @@ function current() {
 
 function render() {
   const needSetup = editingSetup;
-  const needSignin = !needSetup && !state.signed_in;
+  const needSignin = !needSetup && (!state.signed_in || addingService);
   const main = !needSetup && !needSignin;
   $("view-setup").hidden = !needSetup;
   $("view-signin").hidden = !needSignin;
@@ -225,14 +236,42 @@ function render() {
 
 function renderAccount() {
   if (!state) return;
-  const name = identity ? identity.name || identity.account : "Signed in";
+  const ms = state.microsoft_signed_in;
+  const sc = state.sharecraft || [];
+  // The header shows Microsoft 365 when signed in to it, otherwise the first ShareCraft server.
+  const name = ms ? (identity ? identity.name || identity.account : "Signed in") : sc.length ? sc[0].name : "Signed in";
   $("account-name").textContent = name;
-  $("account-access").textContent = `Work account · ${state.can_write ? "Read and write" : "Read only"}`;
+  $("account-access").textContent = ms
+    ? `Work account · ${state.can_write ? "Read and write" : "Read only"}`
+    : sc.length ? `ShareCraft · ${serverHost(sc[0].server)}` : "";
   $("avatar").textContent = (name.match(/\b\w/g) || ["?"]).slice(0, 2).join("").toUpperCase();
-  $("menu-account").textContent = identity ? identity.account : "";
+  const account = ms ? (identity ? identity.account : "") : sc.length ? sc[0].server : "";
+  $("menu-account").textContent = account;
   // Cut short when long; the whole address shows on hover.
-  $("menu-account").title = identity ? identity.account : "";
+  $("menu-account").title = account;
+  $("menu-access").hidden = !ms;
+  $("menu-setup").hidden = !ms;
+  $("menu-signout").hidden = !ms;
   $("menu-access").textContent = state.can_write ? "Switch to read-only access" : "Sign in with write access";
+  $("menu-sharecraft").replaceChildren(...sc.map((s) =>
+    el("button", { role: "menuitem", title: `Forget this computer's key for ${s.server}`, text: `Sign out of ${serverHost(s.server)}`,
+      onclick: () => signOutShareCraft(s) })));
+  const parts = [];
+  if (ms) parts.push("Microsoft 365");
+  if (sc.length) parts.push(`ShareCraft (${sc.map((s) => serverHost(s.server)).join(", ")})`);
+  $("statusbar-text").textContent = `Signed in to ${parts.join(" and ")}`;
+}
+
+async function signOutShareCraft(s) {
+  closePops();
+  const ok = await confirmBox(
+    `Sign out of ${serverHost(s.server)}?`,
+    "Libraries from this server stop synchronizing until you sign in again. The files here and in the libraries are left exactly as they are. To end this computer's access on the server too, remove it from your Computers page in ShareCraft.",
+    "Sign out"
+  );
+  if (!ok) return;
+  try { await invoke("sharecraft_sign_out", { server: s.server }); } catch (e) { toast(e); }
+  await refresh();
 }
 
 function renderHealth() {
@@ -353,7 +392,7 @@ function renderList() {
         {
           class: "conn-item",
           "aria-current": String(c.name === selected),
-          title: `${c.name} \u00b7 ${MODES[c.mode].summary}${state_ ? ` \u00b7 ${state_}` : ""}`,
+          title: `${c.name} \u00b7 ${c.service === "sharecraft" ? "ShareCraft \u00b7 " : ""}${MODES[c.mode].summary}${state_ ? ` \u00b7 ${state_}` : ""}`,
           onclick: () => pick(c.name),
         },
         el("span", { class: `dot ${dotClass(c)}`, "aria-hidden": "true" }),
@@ -386,8 +425,16 @@ function renderDetail() {
   if (!c) return;
   const busy = isBusy(c);
   const mode = MODES[c.mode];
-  const lib = libraryParts(c.library_url);
+  // A ShareCraft connection keeps its server's address; the library is named by the connection.
+  const sharecraft = c.service === "sharecraft";
+  const lib = sharecraft ? { host: serverHost(c.library_url), name: serverHost(c.library_url) } : libraryParts(c.library_url);
+  // What only Microsoft 365 has stays out of sight for a ShareCraft library (D266).
+  for (const id of ["details-open", "bin-open", "perms-open", "seed-box"]) $(id).hidden = sharecraft;
 
+  $("crumb-service").textContent = sharecraft ? "ShareCraft" : "SharePoint";
+  $("explorer-note").textContent = sharecraft
+    ? "Shows a status icon beside each file. The name and icon are for this computer only."
+    : "Shows a status icon beside each file and adds Check out and Check in to the right-click menu. The name and icon are for this computer only.";
   $("crumb-host").textContent = lib.host;
   $("conn-name").textContent = c.name;
   $("conn-sub").textContent = `${lib.name}  ·  ${mode.summary}`;
@@ -404,7 +451,7 @@ function renderDetail() {
   $("problems-bar").className = `problems-bar ${t.bad ? "bad" : t.warn ? "warn" : "notice"}`;
   $("problems-text").textContent = problemsSummary(t);
   const co = c.checked_out || { total: 0, mine: 0 };
-  $("checkouts-bar").hidden = co.total === 0;
+  $("checkouts-bar").hidden = sharecraft || co.total === 0;
   $("checkouts-text").textContent =
     `${co.total.toLocaleString()} ${co.total === 1 ? "file is" : "files are"} checked out` +
     (co.mine ? ` \u00b7 ${co.mine === co.total ? (co.total === 1 ? "by you" : "all by you") : `${co.mine.toLocaleString()} by you`}` : "");
@@ -447,9 +494,15 @@ function renderDetail() {
   $("run-dot").className = `dot ${busy ? "busy" : "ok"}`;
 
   const note = $("readonly-note");
-  note.hidden = c.mode === "archive" || state.can_write;
-  note.textContent =
-    "You are signed in read-only. Preview works, but this mode needs write access: use the account menu to sign in with write access.";
+  if (sharecraft) {
+    // A ShareCraft library says for itself whether it can be changed.
+    note.hidden = !c.read_only;
+    note.textContent = "This library is read-only. Changes you make here are kept on this computer and never sent.";
+  } else {
+    note.hidden = c.mode === "archive" || state.can_write;
+    note.textContent =
+      "You are signed in read-only. Preview works, but this mode needs write access: use the account menu to sign in with write access.";
+  }
 
   $("log-empty-1").textContent = mode.empty1;
   $("log-empty-2").textContent = mode.empty2;
@@ -678,8 +731,8 @@ async function runSync(name, { dryRun = false, confirmDeletes = false } = {}) {
 
 // ---- the sign-in screen -----------------------------------------------------
 // The person types their organization's address. A SharePoint address also needs
-// the registration ID from their administrator; a ShareCraft address cannot be
-// signed in to yet, and the screen says so.
+// the registration ID from their administrator; a ShareCraft address needs none and
+// opens ShareCraft's own page in the browser to allow this computer.
 
 let signinFilled = false;
 let addressKind = null; // { host, service } once the address reads well
@@ -731,13 +784,12 @@ function showAddressKind() {
   const service = addressKind ? addressKind.service : null;
   const sharecraft = service === "sharecraft";
   $("signin-registration").hidden = service !== "sharepoint";
+  // ShareCraft needs no registration ID and has no read-only choice: the person allows
+  // this computer on ShareCraft's own page.
   $("signin-sharecraft").hidden = !sharecraft;
-  if (sharecraft) {
-    $("signin-sharecraft").textContent =
-      `Signing in to ShareCraft is not available yet. DriveCraft will connect to ${addressKind.host} once ShareCraft's sync connection is built. Until then DriveCraft works with SharePoint and OneDrive for work.`;
-  }
   $("signin-access").hidden = sharecraft;
-  $("signin-button").disabled = sharecraft || service === "invalid" || (!service && !state.setup);
+  $("signin-cancel").hidden = !state.signed_in;
+  $("signin-button").disabled = service === "invalid" || (!service && !state.setup);
 }
 
 $("signin-address").addEventListener("input", () => {
@@ -757,9 +809,13 @@ async function signIn(readOnly, errorBox, fromScreen) {
   $("signin-wait").hidden = false;
   $("signin-button").disabled = true;
   try {
-    identity = fromScreen
+    // A ShareCraft sign-in is not the Microsoft account the header and menu show.
+    const shareCraft = fromScreen && addressKind && addressKind.service === "sharecraft";
+    const who = fromScreen
       ? await invoke("sign_in_at", { address: $("signin-address").value, clientId: $("signin-client").value, readOnly })
       : await invoke("login", { readOnly });
+    if (!shareCraft) identity = who;
+    addingService = false;
     await refresh();
   } catch (e) {
     if (errorBox) { errorBox.textContent = sentence(e); errorBox.hidden = false; }
@@ -811,6 +867,16 @@ $("signin-form").addEventListener("submit", (ev) => {
   signIn(readOnly, $("signin-error"), true);
 });
 $("signin-guide").addEventListener("click", () => invoke("open_site", { page: "setup" }).catch(toast));
+$("signin-cancel").addEventListener("click", () => { addingService = false; render(); });
+$("menu-addservice").addEventListener("click", () => {
+  closePops();
+  addingService = true;
+  $("signin-address").value = "";
+  $("signin-error").hidden = true;
+  checkAddress();
+  render();
+  $("signin-address").focus();
+});
 
 // Pop-up menus: the account menu and the library settings.
 const POPS = [["account-button", "account-menu"], ["settings-button", "settings-pop"], ["net-button", "net-menu"]];
@@ -1843,7 +1909,8 @@ let syncLinkWaiting = true; // one may have started the app
 let addLink = null;
 function renderSyncButton() {
   const sb = state.sync_button || { ours: false, other: null };
-  $("syncbtn-wrap").hidden = !state.is_windows;
+  // The browser's Sync button is a SharePoint and OneDrive thing: not for a ShareCraft-only setup.
+  $("syncbtn-wrap").hidden = !state.is_windows || !state.microsoft_signed_in;
   $("syncbtn").checked = sb.ours;
   $("syncbtn-note").textContent = sb.ours
     ? `Sync in your browser opens DriveCraft. Turn this off to give it back${sb.other ? ` to ${sb.other}` : ""}, exactly as it was.`
@@ -1925,14 +1992,139 @@ const addDialog = $("add-dialog");
 function addMode() { return document.querySelector("input[name=add-mode]:checked").value; }
 function updateAddHints() {
   const mode = addMode();
+  const sharecraft = addService === "sharecraft";
   $("add-merge-wrap").hidden = mode !== "sync";
-  $("add-readonly").hidden = mode === "archive" || state.can_write;
+  // The Microsoft sign-in may be read-only; a ShareCraft library says for itself.
+  $("add-readonly").hidden = sharecraft || mode === "archive" || state.can_write;
+  // Ingest is not offered for ShareCraft yet.
+  $("add-ingest").hidden = sharecraft;
+  if (sharecraft && mode === "ingest") document.querySelector("input[name=add-mode][value=archive]").checked = true;
 }
+
+// What the typed address is, and for a ShareCraft server, the library picked from it.
+let addService = null; // "sharepoint" or "sharecraft" once the address reads well
+let addHost = "";
+let addChosen = null;
+let addAsked = 0;
+let addTimer = null;
+
+function signedInTo(host) {
+  return (state.sharecraft || []).some((s) => serverHost(s.server) === host);
+}
+
+// Says what the address is as it is typed, and for ShareCraft offers the next step.
+async function addAddressChanged() {
+  const typed = $("add-address").value.trim();
+  const ask = ++addAsked;
+  let service = null, host = "";
+  if (typed) {
+    try {
+      const at = await invoke("check_address", { address: typed });
+      service = at.service;
+      host = at.host;
+    } catch (e) { /* not an address yet; Connect says why */ }
+  }
+  if (ask !== addAsked) return;
+  // The same server again: keep the libraries and the choice already made.
+  if (service === addService && host === addHost) return;
+  addService = service;
+  addHost = host;
+  addChosen = null;
+  $("add-libraries").hidden = true;
+  $("add-lib-list").replaceChildren();
+  $("add-found").hidden = true;
+  const sharecraft = service === "sharecraft";
+  $("add-signin").hidden = !sharecraft || signedInTo(host);
+  $("add-signin-text").textContent = `This computer is not signed in to ${host}.`;
+  $("add-check").textContent = sharecraft ? "Show libraries" : "Check";
+  if (sharecraft && signedInTo(host)) addLoadLibraries();
+  updateAddHints();
+}
+$("add-address").addEventListener("input", () => {
+  clearTimeout(addTimer);
+  addTimer = setTimeout(addAddressChanged, 300);
+});
+
+async function addLoadLibraries() {
+  const err = $("add-error");
+  err.hidden = true;
+  addChosen = null;
+  $("add-check").disabled = true;
+  try {
+    const libs = await invoke("sharecraft_libraries", { server: $("add-address").value });
+    renderLibraryPicker(libs);
+  } catch (e) {
+    $("add-libraries").hidden = true;
+    err.textContent = sentence(e);
+    err.hidden = false;
+  }
+  $("add-check").disabled = false;
+}
+
+// The libraries of one server, grouped by site; the rows are banded.
+function renderLibraryPicker(libs) {
+  const found = $("add-found");
+  $("add-libraries").hidden = libs.length === 0;
+  found.textContent = libs.length
+    ? `${libs.length} ${libs.length === 1 ? "library" : "libraries"} you can open on ${addHost}. Choose one.`
+    : `You can open no libraries on ${addHost}.`;
+  found.hidden = false;
+  const sites = new Map();
+  for (const l of [...libs].sort((a, b) => a.site.localeCompare(b.site) || a.name.localeCompare(b.name))) {
+    if (!sites.has(l.site)) sites.set(l.site, []);
+    sites.get(l.site).push(l);
+  }
+  $("add-lib-list").replaceChildren(...[...sites].map(([site, rows]) =>
+    el("div", { class: "libgroup" },
+      el("h4", { class: "libsite", text: site }),
+      ...rows.map((l) => {
+        const radio = el("input", { type: "radio", name: "add-library", value: l.id });
+        radio.addEventListener("change", () => {
+          addChosen = l;
+          found.textContent = l.read_only
+            ? `${l.site} / ${l.name} is read-only: changes you make here are kept and never sent.`
+            : `${l.site} / ${l.name}`;
+        });
+        const tags = el("span", { class: "libtags" });
+        if (l.read_only) tags.append(el("span", { class: "tag", text: "read-only" }));
+        if (l.on_demand) tags.append(el("span", { class: "tag", text: "on demand" }));
+        return el("label", { class: "librow" },
+          radio,
+          el("span", { class: "libname", text: l.name, title: `${l.site} / ${l.name}` }),
+          el("span", { class: "libmeta", text: `${l.kind} · ${humanBytes(l.size).join(" ")} · ${l.files.toLocaleString()} files` }),
+          tags);
+      }))));
+}
+
+$("add-signin-button").addEventListener("click", async () => {
+  const err = $("add-error");
+  err.hidden = true;
+  $("add-signin-button").disabled = true;
+  $("add-signin-text").textContent = `Waiting for you to allow this computer in your browser (${addHost})…`;
+  try {
+    await invoke("sign_in_at", { address: $("add-address").value, clientId: "", readOnly: false });
+    await refresh();
+    $("add-signin").hidden = true;
+    await addLoadLibraries();
+  } catch (e) {
+    $("add-signin-text").textContent = `This computer is not signed in to ${addHost}.`;
+    err.textContent = sentence(e);
+    err.hidden = false;
+  }
+  $("add-signin-button").disabled = false;
+});
 function openAdd() {
   closePops();
   $("add-form").reset();
   $("add-found").hidden = true;
   $("add-error").hidden = true;
+  addService = null;
+  addHost = "";
+  addChosen = null;
+  addAsked++;
+  $("add-signin").hidden = true;
+  $("add-libraries").hidden = true;
+  $("add-check").textContent = "Check";
   addLink = null;
   $("add-from").hidden = true;
   updateAddHints();
@@ -1962,6 +2154,15 @@ $("add-check").addEventListener("click", async () => {
   found.hidden = true;
   err.hidden = true;
   $("add-check").disabled = true;
+  // The button may be pressed before the address has been read.
+  clearTimeout(addTimer);
+  await addAddressChanged();
+  if (addService === "sharecraft") {
+    $("add-check").disabled = false;
+    if (signedInTo(addHost)) await addLoadLibraries();
+    else $("add-signin").hidden = false;
+    return;
+  }
   try {
     const lib = await invoke("check_library", { address: $("add-address").value });
     found.textContent = `Found: ${lib.name} (${decoded(lib.url)})`;
@@ -1978,12 +2179,30 @@ $("add-form").addEventListener("submit", async (ev) => {
   err.hidden = true;
   $("add-submit").disabled = true;
   try {
+    clearTimeout(addTimer);
+    await addAddressChanged();
+    let yes = false;
+    if (addService === "sharecraft") {
+      if (!addChosen) throw "choose a library from the list; press Show libraries to see them";
+      // An on-demand library is copied whole; the person agrees to its size first (D258).
+      if (addChosen.on_demand) {
+        const ok = await confirmBox(
+          "Connect an on-demand library?",
+          `This library is ${humanBytes(addChosen.size).join(" ")}. All of it will be downloaded through ShareCraft. Continue?`,
+          "Connect"
+        );
+        if (!ok) { $("add-submit").disabled = false; return; }
+        yes = true;
+      }
+    }
     const name = await invoke("connect", {
       address: $("add-address").value,
       folder: $("add-folder").value,
       mode: addMode(),
       name: $("add-name").value,
       merge: $("add-merge").checked,
+      library: addService === "sharecraft" ? addChosen.id : null,
+      yes,
     });
     selected = name;
     addDialog.close();
