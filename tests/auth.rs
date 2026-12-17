@@ -81,7 +81,7 @@ async fn code_sign_in_is_saved_and_renewed() {
 // ---- ShareCraft device sign-in ------------------------------------------------
 
 use drivecraft::remote::Identity;
-use drivecraft::sharecraft_auth::{forget, load, save, sign_in, ShareCraftSignIn};
+use drivecraft::sharecraft_auth::{forget, forget_all, load, save, sign_in, ShareCraftSignIn};
 
 /// The browser, replaced by a function that opens the Allow page and follows the
 /// redirect back to DriveCraft's loopback address. `before` may send other requests to
@@ -184,4 +184,47 @@ fn save_load_forget() {
     assert_eq!(left[0].key, "scd_KEY-TWO");
     forget(&store, &url::Url::parse("https://nowhere.example/").unwrap()).unwrap();
     assert_eq!(load(&store).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn idle_stray_connection_does_not_block_sign_in() {
+    let sc = FakeShareCraft::start().await;
+    let idle = std::sync::Mutex::new(Vec::new());
+    let open = |address: &str| {
+        let page = url::Url::parse(address).unwrap();
+        let back = url::Url::parse(&loopback_of(&page)).unwrap();
+        // A speculative connection that never sends a request, opened first.
+        let stray = std::net::TcpStream::connect(("127.0.0.1", back.port().unwrap())).unwrap();
+        idle.lock().unwrap().push(stray);
+        browser(None)(address);
+    };
+    let got = tokio::time::timeout(std::time::Duration::from_secs(3), sign_in(&sc.url(), "OFFICE-PC", open))
+        .await
+        .expect("sign-in finished promptly")
+        .unwrap();
+    assert_eq!(got.key, KEY);
+}
+
+#[test]
+fn debug_output_hides_the_key() {
+    let s = ShareCraftSignIn {
+        server: url::Url::parse("https://a.example/").unwrap(),
+        key: "scd_SECRET-KEY".into(),
+        key_id: "id".into(),
+        person: Identity::default(),
+    };
+    let shown = format!("{s:?}");
+    assert!(!shown.contains("SECRET-KEY"), "{shown}");
+}
+
+#[test]
+fn full_logout_removes_the_file_even_when_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("sharecraft-signins.bin");
+    forget_all(&store).unwrap();
+    std::fs::write(&store, b"not a valid sign-in file").unwrap();
+    assert!(load(&store).is_err());
+    forget_all(&store).unwrap();
+    assert!(!store.exists());
+    assert!(load(&store).unwrap().is_empty());
 }

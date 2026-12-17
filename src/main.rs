@@ -464,9 +464,7 @@ async fn run(cli: Cli) -> Result<bool> {
             if let Ok(auth) = home.authenticator() {
                 auth.logout()?;
             }
-            for s in drivecraft::sharecraft_auth::load(&home.sharecraft_store()).unwrap_or_default() {
-                drivecraft::sharecraft_auth::forget(&home.sharecraft_store(), &s.server)?;
-            }
+            drivecraft::sharecraft_auth::forget_all(&home.sharecraft_store())?;
             println!("Signed out on this machine.");
         }
         Cmd::Whoami => {

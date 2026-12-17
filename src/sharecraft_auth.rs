@@ -22,13 +22,25 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const WAIT: Duration = Duration::from_secs(600);
 
 /// One computer's sign-in to one ShareCraft server.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ShareCraftSignIn {
     pub server: url::Url,
     /// The device key. A secret: never print or log it.
     pub key: String,
     pub key_id: String,
     pub person: Identity,
+}
+
+impl std::fmt::Debug for ShareCraftSignIn {
+    /// Never shows the key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShareCraftSignIn")
+            .field("server", &self.server.as_str())
+            .field("key", &"<hidden>")
+            .field("key_id", &self.key_id)
+            .field("person", &self.person)
+            .finish()
+    }
 }
 
 fn random_token(bytes: usize) -> Result<String> {
@@ -130,46 +142,75 @@ fn endpoint(server: &url::Url, last: &str) -> url::Url {
 
 /// Wait for the browser to come back to the local port. A request with the wrong
 /// `state`, or with neither a code nor an error, is answered and ignored: only the
-/// response to this sign-in counts.
+/// response to this sign-in counts. Each connection is handled on its own task with a
+/// read timeout, so the idle connections browsers open ahead of time block nothing.
 async fn wait_for_code(listener: &tokio::net::TcpListener, state: &str) -> Result<String> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<String>>();
     loop {
-        let (mut sock, _) = listener.accept().await?;
-        let mut buf = vec![0u8; 8192];
-        let n = sock.read(&mut buf).await.unwrap_or(0);
-        let head = String::from_utf8_lossy(&buf[..n]).to_string();
-        let target = head.split_whitespace().nth(1).unwrap_or("/").to_string();
-        let params: std::collections::HashMap<String, String> = url::Url::parse(&format!("http://localhost{target}"))
-            .map(|u| u.query_pairs().into_owned().collect())
-            .unwrap_or_default();
-        let mine = params.get("state").map(|s| s.as_str()) == Some(state);
-
-        let (status, message, outcome) = if mine && params.get("error").is_some() {
-            let what = params["error"].as_str();
-            let e = if what == "cancelled" { anyhow!("Signing in was cancelled.") } else { anyhow!("ShareCraft refused the sign-in: {what}") };
-            ("200 OK", "Signing in was cancelled. You can close this tab.", Some(Err(e)))
-        } else if mine && params.get("code").is_some() {
-            ("200 OK", "DriveCraft is signed in. You can close this tab.", Some(Ok(params["code"].clone())))
-        } else if params.contains_key("code") || params.contains_key("error") {
-            ("400 Bad Request", "This response did not match the sign-in DriveCraft started. Nothing was signed in.", None)
-        } else {
-            ("404 Not Found", "", None)
-        };
-        let body = format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>DriveCraft</title></head>\
-             <body style=\"font-family:sans-serif;margin:3rem\"><h1>DriveCraft</h1><p>{message}</p></body></html>"
-        );
-        let reply = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let _ = sock.write_all(reply.as_bytes()).await;
-        let _ = sock.shutdown().await;
-        if let Some(outcome) = outcome {
-            return outcome;
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (sock, _) = accepted?;
+                let (tx, state) = (tx.clone(), state.to_string());
+                tokio::spawn(async move {
+                    if let Some(outcome) = handle_connection(sock, &state).await {
+                        let _ = tx.send(outcome);
+                    }
+                });
+            }
+            outcome = rx.recv() => {
+                return outcome.unwrap_or_else(|| Err(anyhow!("Signing in stopped unexpectedly.")));
+            }
         }
     }
 }
 
+/// Reads one request line (waiting up to five seconds for it), answers it, and says
+/// what it meant for the sign-in, if anything.
+async fn handle_connection(mut sock: tokio::net::TcpStream, state: &str) -> Option<Result<String>> {
+    let mut head = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut buf = [0u8; 2048];
+        while head.len() < 8192 && !head.windows(2).any(|w| w == b"\r\n") {
+            match sock.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => head.extend_from_slice(&buf[..n]),
+            }
+        }
+    })
+    .await;
+    if read.is_err() || head.is_empty() {
+        return None;
+    }
+    let head = String::from_utf8_lossy(&head).to_string();
+    let target = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+    let params: std::collections::HashMap<String, String> = url::Url::parse(&format!("http://localhost{target}"))
+        .map(|u| u.query_pairs().into_owned().collect())
+        .unwrap_or_default();
+    let mine = params.get("state").map(|s| s.as_str()) == Some(state);
+
+    let (status, message, outcome) = if mine && params.get("error").is_some() {
+        let what: String = params["error"].chars().filter(|c| !c.is_control()).take(100).collect();
+        let e = if what == "cancelled" { anyhow!("Signing in was cancelled.") } else { anyhow!("ShareCraft refused the sign-in: {what}") };
+        ("200 OK", "Signing in was cancelled. You can close this tab.", Some(Err(e)))
+    } else if mine && params.get("code").is_some() {
+        ("200 OK", "DriveCraft is signed in. You can close this tab.", Some(Ok(params["code"].clone())))
+    } else if params.contains_key("code") || params.contains_key("error") {
+        ("400 Bad Request", "This response did not match the sign-in DriveCraft started. Nothing was signed in.", None)
+    } else {
+        ("404 Not Found", "", None)
+    };
+    let body = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>DriveCraft</title></head>\
+         <body style=\"font-family:sans-serif;margin:3rem\"><h1>DriveCraft</h1><p>{message}</p></body></html>"
+    );
+    let reply = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = sock.write_all(reply.as_bytes()).await;
+    let _ = sock.shutdown().await;
+    outcome
+}
 // ---- keeping the sign-ins between runs --------------------------------------
 
 #[derive(Serialize, Deserialize)]
@@ -239,4 +280,13 @@ pub fn forget(store: &Path, server: &url::Url) -> Result<()> {
         write_all(store, &all)?;
     }
     Ok(())
+}
+
+/// Forgets every ShareCraft sign-in by deleting the file, even one that cannot be read.
+pub fn forget_all(store: &Path) -> Result<()> {
+    match std::fs::remove_file(store) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
