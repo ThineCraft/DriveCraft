@@ -349,8 +349,24 @@ impl Catalog {
         service: Service,
         hash_kind: HashKind,
     ) -> Result<Connection> {
+        self.add_connection_with(name, drive_id, web_url, local_path, mode, service, hash_kind, false)
+    }
+
+    /// Like `add_connection`, with the library's read-only flag stored in the same write.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_connection_with(
+        &self,
+        name: &str,
+        drive_id: &str,
+        web_url: &str,
+        local_path: &Path,
+        mode: Mode,
+        service: Service,
+        hash_kind: HashKind,
+        read_only: bool,
+    ) -> Result<Connection> {
         self.db.execute(
-            "INSERT INTO connections(name, drive_id, web_url, local_path, mode, service, hash_kind) VALUES(?,?,?,?,?,?,?)",
+            "INSERT INTO connections(name, drive_id, web_url, local_path, mode, service, hash_kind, read_only) VALUES(?,?,?,?,?,?,?,?)",
             params![
                 name,
                 drive_id,
@@ -358,7 +374,8 @@ impl Catalog {
                 local_path.to_string_lossy(),
                 mode.as_str(),
                 service.as_str(),
-                hash_kind.as_str()
+                hash_kind.as_str(),
+                read_only as i64
             ],
         )?;
         Ok(self.connection(name)?.expect("just inserted"))

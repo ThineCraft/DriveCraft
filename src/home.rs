@@ -232,6 +232,8 @@ impl std::fmt::Display for NotSignedIn {
 
 impl std::error::Error for NotSignedIn {}
 
+
+
 /// What is said when a Microsoft-only feature is asked of a ShareCraft library.
 pub const NOT_FOR_SHARECRAFT: &str = "Not available for ShareCraft libraries yet.";
 
@@ -440,7 +442,8 @@ pub async fn connect_sharecraft(
         }
     }
 
-    let connection = cat.add_connection(
+    // One write: a connection is never seen without its read-only flag.
+    let connection = cat.add_connection_with(
         &name,
         &lib.id,
         &server,
@@ -448,9 +451,8 @@ pub async fn connect_sharecraft(
         req.mode,
         Service::ShareCraft,
         crate::remote::HashKind::Sha256,
+        lib.read_only,
     )?;
-    cat.set_read_only(connection.id, lib.read_only)?;
-    let connection = cat.connection_by_id(connection.id)?;
     Ok(ShareCraftConnected { connection, library: lib, folder_had_files: has_files })
 }
 
