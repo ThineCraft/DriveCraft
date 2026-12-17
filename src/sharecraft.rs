@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -57,6 +58,8 @@ pub struct ShareCraftRemote {
     not_before: Mutex<Instant>,
     /// The id every write of this run carries.
     run: Mutex<String>,
+    /// Something was written under the current run id, so the server needs to be told it ended.
+    wrote: AtomicBool,
     pub max_attempts: u32,
     /// Files are sent in pieces of this size.
     pub chunk_size: u64,
@@ -198,6 +201,7 @@ impl ShareCraftRemote {
             pacer: Pacer::new(Instant::now()),
             not_before: Mutex::new(Instant::now()),
             run: Mutex::new(new_run_id()),
+            wrote: AtomicBool::new(false),
             max_attempts: 6,
             chunk_size: 8 * 1024 * 1024,
         }
@@ -216,7 +220,9 @@ impl ShareCraftRemote {
         self.url(&s)
     }
 
+    /// The run id for a write that is about to be sent.
     fn run_id(&self) -> String {
+        self.wrote.store(true, Ordering::Relaxed);
         self.run.lock().unwrap().clone()
     }
 
@@ -255,7 +261,7 @@ impl ShareCraftRemote {
             let resp = match req.send().await {
                 Ok(r) => r,
                 Err(e) => {
-                    if !resilient || attempt >= self.max_attempts {
+                    if !(resilient || e.is_connect()) || attempt >= self.max_attempts {
                         return Err(Fail { status: 0, name: String::new(), error: RemoteError::Other(format!("network error: {e}")) });
                     }
                     tokio::time::sleep(backoff(attempt)).await;
@@ -364,11 +370,16 @@ impl ShareCraftRemote {
 
     /// Tell the server this run is over (it matters for a GitHub library, where the
     /// writes of one run become one commit), and start a new run id for the next one.
+    /// Best effort: nothing is sent when the run wrote nothing, and one short try is made.
     pub async fn end_run(&self) -> RemoteResult<()> {
-        let id = self.run_id();
+        if !self.wrote.swap(false, Ordering::Relaxed) {
+            return Ok(());
+        }
+        let id = std::mem::replace(&mut *self.run.lock().unwrap(), new_run_id());
         let url = self.url(&["api", "sync", "v1", "runs", &id, "end"]);
-        self.send(|c| c.post(url.clone())).await?;
-        *self.run.lock().unwrap() = new_run_id();
+        self.send_raw(false, |c| c.post(url.clone()).timeout(Duration::from_secs(5)))
+            .await
+            .map_err(|f| f.error)?;
         Ok(())
     }
 
@@ -603,9 +614,12 @@ impl Remote for ShareCraftRemote {
         }
         let run = self.run_id();
         let start_url = self.url(&["api", "uploads"]);
+        // Not tried again after a lost answer (that could leave sessions behind); a connection that
+        // could not be made is, since nothing was sent.
         let started = self
-            .send(|c| c.post(start_url.clone()).header("X-Sync-Run", run.as_str()).json(&body))
-            .await?;
+            .send_raw(false, |c| c.post(start_url.clone()).header("X-Sync-Run", run.as_str()).json(&body))
+            .await
+            .map_err(|f| f.error)?;
         let v: Value = started.json().await.map_err(RemoteError::other)?;
         let session = v["id"].as_str().ok_or_else(|| RemoteError::Other("the server gave no upload id".into()))?.to_string();
         let mut received = v["received"].as_u64().unwrap_or(0);
@@ -648,6 +662,13 @@ impl Remote for ShareCraftRemote {
             Some(e) => e.to_string(),
             None => self.item(library, item_id).await?.etag.unwrap_or_default(),
         };
+        if version.is_empty() {
+            // The server answers 422 to a delete without a version, and a file with no
+            // revision has none to give. Asking would only be refused again every run.
+            return Err(RemoteError::Other(
+                "ShareCraft cannot delete a file that has no version yet from here; delete it in ShareCraft".into(),
+            ));
+        }
         let mut url = self.lib_url(library, &["items", item_id]);
         url.query_pairs_mut().append_pair("version", &version);
         let run = self.run_id();

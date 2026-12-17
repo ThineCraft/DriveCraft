@@ -101,29 +101,44 @@ async fn start_again_mid_run_relists_without_deleting() {
     let r1 = rig.run().await.unwrap();
     assert_eq!(r1.downloaded, 5);
 
-    // The bookmark ages out, c.txt goes without a word in the change list, and the new
-    // listing is cut off by a second "start again" half way through.
+    // The bookmark ages out (the server answers 410 start_again to the bookmark read),
+    // c.txt goes without a word in the change list, and the new listing fails on its
+    // second page.
     fake.expire_bookmarks();
     fake.remove_silently("c.txt");
-    fake.fault("page=", 0, 1, 410, json!({"error": "start_again"}));
+    fake.fault("page=", 0, 1, 422, json!({"error": "invalid_request"}));
     let starts = fake.listing_starts();
     let err = rig.run().await.expect_err("the listing was cut off");
-    assert!(format!("{err:#}").contains("rescan") || format!("{err:#}").contains("full"), "{err:#}");
+    assert_eq!(
+        format!("{err:#}"),
+        "reading changes from the server: server error 422 (invalid_request)"
+    );
     assert_eq!(fake.listing_starts() - starts, 1, "one fresh listing");
     // Nothing was deleted on the strength of a listing that was never finished.
     for n in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
         assert!(rig.path(n).exists(), "{n} was deleted from a half-read list");
     }
 
-    // The next run starts again once, reads the whole list, and only then judges.
-    fake.expire_listings();
-    let starts = fake.listing_starts();
+    // The next run goes on with that listing, reads the rest, and only then judges.
     rig.run().await.unwrap();
-    assert_eq!(fake.listing_starts() - starts, 1, "one fresh listing");
+    assert_eq!(fake.listing_starts() - starts, 1, "still one fresh listing");
     assert!(!rig.path("c.txt").exists(), "gone from the complete listing, unchanged here");
     for n in ["a.txt", "b.txt", "d.txt", "e.txt"] {
         assert!(rig.path(n).exists(), "{n}");
     }
+
+    // A 410 on a later read of one run's change list (the floor passed while reading):
+    // one fresh listing, and the edits already read are not lost.
+    fake.set_change_cap(1);
+    fake.put("d.txt", b"d two");
+    fake.put("e.txt", b"e two");
+    fake.fault("after=", 1, 1, 410, json!({"error": "start_again"}));
+    let starts = fake.listing_starts();
+    rig.run().await.unwrap();
+    assert_eq!(fake.listing_starts() - starts, 1, "one fresh listing");
+    assert_eq!(rig.read("d.txt").as_deref(), Some("d two"));
+    assert_eq!(rig.read("e.txt").as_deref(), Some("e two"));
+    assert!(rig.path("a.txt").exists() && rig.path("b.txt").exists());
 }
 
 #[tokio::test]
@@ -408,23 +423,87 @@ async fn key_removed_mid_run_stops_cleanly() {
 #[tokio::test]
 async fn unknown_parent_fetched_by_id() {
     let fake = FakeShareCraft::start().await;
-    // The person can open only the file, so the two folders above it come as nothing
-    // in the listing and are read by their ids.
-    fake.put("top/mid/x.txt", b"deep");
     fake.put("y.txt", b"y");
+    let rig = Rig::sharecraft(&fake);
+    rig.run().await.unwrap();
+
+    // Later the person is given a file two folders down. A full listing names the folders
+    // above it as ordinary folders, but a bookmark read names only the file, whose parent
+    // is then unknown: it is read by its id, and so is the one above that.
+    fake.put("top/mid/x.txt", b"deep");
     fake.hide_from_feed("top");
     fake.hide_from_feed("top/mid");
-    let rig = Rig::sharecraft(&fake);
     let rep = rig.run().await.unwrap();
     assert_eq!(rig.read("top/mid/x.txt").as_deref(), Some("deep"));
-    assert_eq!(rig.read("y.txt").as_deref(), Some("y"));
-    assert_eq!(rep.downloaded, 2);
+    assert_eq!(rep.downloaded, 1);
     let mid = fake.id_of("top/mid").unwrap();
     let top = fake.id_of("top").unwrap();
     assert_eq!(fake.count_requests(&format!("/items/{mid}")), 1, "mid read once");
     assert_eq!(fake.count_requests(&format!("/items/{top}")), 1, "then the one above it");
+
+    // A later full listing has those folders as ordinary folders: nothing is judged missing.
+    fake.expire_bookmarks();
+    let starts = fake.listing_starts();
+    let rep = rig.run().await.unwrap();
+    assert_eq!(fake.listing_starts() - starts, 1);
+    assert_eq!(rep.deleted_local, 0);
+    assert_eq!(rig.read("top/mid/x.txt").as_deref(), Some("deep"));
+    assert_eq!(rig.read("y.txt").as_deref(), Some("y"));
 }
 
+#[tokio::test]
+async fn run_end_not_sent_when_nothing_written() {
+    let fake = FakeShareCraft::start().await;
+    let rig = Rig::sharecraft(&fake);
+    fake.put("a.txt", b"alpha");
+    // A run that only reads says nothing to the server about ending.
+    rig.run().await.unwrap();
+    assert_eq!(fake.count_requests("/runs/"), 0);
+    <ShareCraftRemote as Remote>::end_run(&rig.remote).await.unwrap();
+    assert_eq!(fake.count_requests("/runs/"), 0);
+}
+
+#[tokio::test]
+async fn end_run_failure_does_not_delay_or_fail_the_run() {
+    let fake = FakeShareCraft::start().await;
+    let rig = Rig::sharecraft(&fake);
+    rig.run().await.unwrap();
+    rig.write("new.txt", "fresh");
+    // The server fails the end call: one try, no waiting, and the run still succeeds.
+    fake.fault("/runs/", 0, 5, 500, json!({"error": "unavailable"}));
+    let t = Instant::now();
+    let r = rig.run().await.unwrap();
+    assert_eq!(r.uploaded, 1);
+    assert_eq!(fake.count_requests("/runs/"), 1, "one try");
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert_eq!(fake.read("new.txt").unwrap(), b"fresh");
+}
+
+#[tokio::test]
+async fn upload_start_is_not_tried_again_after_a_server_error() {
+    let fake = FakeShareCraft::start().await;
+    let r = remote(&fake);
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("f.bin");
+    std::fs::write(&src, b"some bytes").unwrap();
+    fake.fault("POST /api/uploads", 0, 3, 500, json!({"error": "unavailable"}));
+    let t = Instant::now();
+    let res = r.upload(LIBRARY, UploadTarget::New { parent_id: LIBRARY, name: "f.bin" }, &src, None).await;
+    assert!(res.is_err());
+    assert_eq!(fake.count_requests("POST /api/uploads"), 1, "the start was sent once");
+    assert!(t.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn delete_of_a_file_without_a_version_is_not_sent_blank() {
+    let fake = FakeShareCraft::start().await;
+    let id = fake.put("empty.txt", b"");
+    let r = remote(&fake);
+    let e = r.delete(LIBRARY, &id, None).await.unwrap_err();
+    assert!(matches!(e, RemoteError::Other(ref m) if m.contains("no version")), "{e:?}");
+    assert_eq!(fake.count_requests("DELETE"), 0, "nothing is sent that the server would refuse every time");
+    assert!(fake.exists("empty.txt"));
+}
 #[tokio::test]
 async fn sync_round_trip_through_engine() {
     let fake = FakeShareCraft::start().await;
@@ -438,7 +517,7 @@ async fn sync_round_trip_through_engine() {
     assert_eq!((r.downloaded, r.failed), (2, 0), "{:?}", r.warnings);
     assert_eq!(rig.read("a.txt").as_deref(), Some("alpha"));
     assert_eq!(rig.read("docs/b.txt").as_deref(), Some("bravo"));
-    assert!(!fake.ended_runs().is_empty(), "the run was ended");
+    assert!(fake.ended_runs().is_empty(), "a run that wrote nothing is not ended");
 
     // The server asks for the top level to be listed again, as after an access change.
     fake.relist_root();
@@ -459,6 +538,7 @@ async fn sync_round_trip_through_engine() {
     assert!(fake.upload_starts().iter().all(|s| s["sha256"].as_str().is_some_and(|h| h.len() == 64)));
     let runs = fake.write_runs();
     assert!(!runs.is_empty() && runs.iter().all(|x| !x.is_empty()));
+    assert_eq!(fake.ended_runs(), vec![runs[0].clone()], "the run that wrote was ended");
 
     // Create, edit, rename, delete on the server.
     fake.put("docs/b.txt", b"bravo edited there");

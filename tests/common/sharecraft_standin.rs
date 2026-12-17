@@ -216,9 +216,7 @@ impl St {
                 if n.folder {
                     queue.insert(0, id.clone());
                 }
-                if !n.hidden {
-                    out.push(id.clone());
-                }
+                out.push(id.clone());
             }
         }
         out
@@ -414,6 +412,8 @@ fn handle(st: &mut St, req: &Request) -> ResponseTemplate {
             }
             match query(req, "version") {
                 None => return err(422, "invalid_request"),
+                // An empty version reads as none at all.
+                Some(v) if v.is_empty() => return err(422, "invalid_request"),
                 Some(v) if !st.nodes[*id].folder && v != st.version_of(id) => return err(409, "stale_version"),
                 _ => {}
             }
@@ -570,8 +570,9 @@ fn changes(st: &mut St, req: &Request) -> ResponseTemplate {
                     let Some((epoch, off)) = t.strip_prefix('p').and_then(|t| t.split_once('.')) else {
                         return err(422, "invalid_request");
                     };
-                    if epoch.parse::<u64>().ok() != Some(st.epoch) {
-                        return err(410, "start_again");
+                    // The server never answers 410 to a page token; only a bookmark below the floor.
+                    if epoch.parse::<u64>().is_err() {
+                        return err(422, "invalid_request");
                     }
                     off.parse::<usize>().unwrap_or(0)
                 }
@@ -736,8 +737,8 @@ impl FakeShareCraft {
         })
     }
 
-    /// A folder the person reaches only through something below it: it is left out of
-    /// listings and change lists, but can be read by its id.
+    /// A folder the person reaches only through something below it: a full listing names it
+    /// as an ordinary folder, a bookmark read leaves it out, and it can be read by its id.
     pub fn hide_from_feed(&self, path: &str) {
         self.with(|st| {
             let id = st.resolve(path).expect("folder");
