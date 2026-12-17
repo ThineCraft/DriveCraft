@@ -412,8 +412,6 @@ fn handle(st: &mut St, req: &Request) -> ResponseTemplate {
             }
             match query(req, "version") {
                 None => return err(422, "invalid_request"),
-                // An empty version reads as none at all.
-                Some(v) if v.is_empty() => return err(422, "invalid_request"),
                 Some(v) if !st.nodes[*id].folder && v != st.version_of(id) => return err(409, "stale_version"),
                 _ => {}
             }

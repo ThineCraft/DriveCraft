@@ -662,13 +662,6 @@ impl Remote for ShareCraftRemote {
             Some(e) => e.to_string(),
             None => self.item(library, item_id).await?.etag.unwrap_or_default(),
         };
-        if version.is_empty() {
-            // The server answers 422 to a delete without a version, and a file with no
-            // revision has none to give. Asking would only be refused again every run.
-            return Err(RemoteError::Other(
-                "ShareCraft cannot delete a file that has no version yet from here; delete it in ShareCraft".into(),
-            ));
-        }
         let mut url = self.lib_url(library, &["items", item_id]);
         url.query_pairs_mut().append_pair("version", &version);
         let run = self.run_id();

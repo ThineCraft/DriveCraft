@@ -495,14 +495,14 @@ async fn upload_start_is_not_tried_again_after_a_server_error() {
 }
 
 #[tokio::test]
-async fn delete_of_a_file_without_a_version_is_not_sent_blank() {
+async fn delete_of_a_revisionless_file_succeeds() {
     let fake = FakeShareCraft::start().await;
     let id = fake.put("empty.txt", b"");
     let r = remote(&fake);
-    let e = r.delete(LIBRARY, &id, None).await.unwrap_err();
-    assert!(matches!(e, RemoteError::Other(ref m) if m.contains("no version")), "{e:?}");
-    assert_eq!(fake.count_requests("DELETE"), 0, "nothing is sent that the server would refuse every time");
-    assert!(fake.exists("empty.txt"));
+    r.delete(LIBRARY, &id, None).await.unwrap();
+    assert!(!fake.exists("empty.txt"));
+    assert_eq!(fake.count_requests("DELETE"), 1);
+    assert!(fake.requests().iter().any(|l| l.ends_with("?version=")), "{:?}", fake.requests());
 }
 #[tokio::test]
 async fn sync_round_trip_through_engine() {
