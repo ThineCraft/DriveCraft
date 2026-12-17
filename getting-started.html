@@ -14,7 +14,7 @@
     <header>
       <p>ThineCraft project guide</p>
       <h1>DriveCraft: getting started</h1>
-      <p><strong>Status:</strong> Early prototype. The core passes its automated tests against a stand-in server, and the command line and the desktop app have each had a manual trial against a small SharePoint Online test library (two-way sync between two folders, including a conflict). It has not been tried on a large or heavily used library. Treat first runs as a trial and follow the order below.</p>
+      <p><strong>Status:</strong> Early prototype. The core passes its automated tests against a stand-in server, and the command line and the desktop app have each had a manual trial against a small SharePoint Online test library (two-way sync between two folders, including a conflict). It has not been tried on a large or heavily used library. Treat first runs as a trial and follow the order below. ShareCraft libraries can also be connected; that part is built and tested against a stand-in server only (see <a href="#sharecraft">ShareCraft libraries</a>).</p>
       <p><a href="scope.html">Project scope</a></p>
     </header>
 
@@ -191,14 +191,14 @@ drivecraft permissions NAME --refresh</code></pre>
       <h3>In the desktop app</h3>
       <ol>
         <li>Open the account menu (top right) and choose <strong>Sign in to another service</strong>. Type the server's address, such as <code>share.example.org</code>, and sign in. The sign-in opens in your browser.</li>
-        <li>Choose <strong>Connect a library</strong>, type the server's address and choose <strong>Check</strong>.</li>
+        <li>Choose <strong>Connect a library</strong>, type the server's address and choose <strong>Show libraries</strong>.</li>
         <li>Choose a library from the list, give a local folder and choose Connect. An on-demand library shows its size and asks before anything is copied.</li>
       </ol>
       <h3>From the command line</h3>
       <pre><code>drivecraft login https://share.example.org
 drivecraft connect https://share.example.org --library "SITE/LIBRARY" --folder C:\DriveCraft\Library
 drivecraft sync NAME --dry-run</code></pre>
-      <ul>
+      <ul class="banded">
         <li><code>login</code> opens the browser to sign in. <code>drivecraft whoami</code> lists the sign-ins, and <code>drivecraft logout https://share.example.org</code> forgets one on this computer.</li>
         <li><code>--library</code> takes <code>site/library</code> as the server lists it. If two libraries have the same site and name, give the library's id instead.</li>
         <li><code>--folder</code> is optional. Without it, DriveCraft makes a folder named for the library in the current folder.</li>
