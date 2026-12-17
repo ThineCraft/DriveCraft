@@ -91,6 +91,12 @@ const PROBLEM_KINDS = {
 };
 
 // The host of a ShareCraft server's address, for naming it in the interface.
+// A server's address with scheme, host and port made comparable ("contoso.sharecraft.io"
+// and "https://contoso.sharecraft.io/" are the same server).
+function serverKey(text) {
+  const t = String(text).trim();
+  try { return new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(t) ? t : `https://${t}`).origin.toLowerCase(); } catch (e) { return t.toLowerCase(); }
+}
 function serverHost(url) {
   try { return new URL(url).hostname; } catch (e) { return String(url).replace(/^https?:\/\//, "").replace(/\/+$/, ""); }
 }
@@ -424,9 +430,18 @@ function renderDetail() {
   $("conn").hidden = !c;
   if (!c) return;
   const busy = isBusy(c);
-  const mode = MODES[c.mode];
   // A ShareCraft connection keeps its server's address; the library is named by the connection.
   const sharecraft = c.service === "sharecraft";
+  // A read-only ShareCraft library only ever receives: say so, not "two-way".
+  const mode = sharecraft && c.read_only
+    ? Object.assign({}, MODES[c.mode], {
+        summary: "Download only (read-only library)",
+        help: "This library is read-only. Changes in the library come here; changes made here are kept and never sent.",
+        localNote: MODES.archive.localNote,
+        arrow: MODES.archive.arrow,
+        protect: "Library protected",
+      })
+    : MODES[c.mode];
   const lib = sharecraft ? { host: serverHost(c.library_url), name: serverHost(c.library_url) } : libraryParts(c.library_url);
   // What only Microsoft 365 has stays out of sight for a ShareCraft library (D266).
   for (const id of ["details-open", "bin-open", "perms-open", "seed-box"]) $(id).hidden = sharecraft;
@@ -443,6 +458,9 @@ function renderDetail() {
   $("conn-open-tile").title = `Open ${c.folder}`;
   $("flow-local-sub").textContent = mode.localNote;
   $("flow-remote-name").textContent = lib.name;
+  $("flow-remote-service").textContent = sharecraft ? "ShareCraft" : "SharePoint";
+  const person = sharecraft && (state.sharecraft || []).find((s) => serverKey(s.server) === serverKey(c.library_url));
+  $("flow-remote-sub").textContent = sharecraft ? (person ? person.name : "Not signed in") : "Work account";
   $("conn-library").title = `Open ${decoded(c.library_url)} in your browser`;
   for (const id of ["arrow-right", "arrow-left", "arrow-both"]) $(id).toggleAttribute("hidden", id !== mode.arrow);
   $("conn-missing").hidden = c.folder_exists || c.local_items === 0;
@@ -789,6 +807,8 @@ function showAddressKind() {
   $("signin-sharecraft").hidden = !sharecraft;
   $("signin-access").hidden = sharecraft;
   $("signin-cancel").hidden = !state.signed_in;
+  // The registration by hand is a Microsoft thing.
+  $("signin-setup").hidden = sharecraft;
   $("signin-button").disabled = service === "invalid" || (!service && !state.setup);
 }
 
@@ -1869,6 +1889,13 @@ function problemRow(p) {
     actions.append(el("button", { class: "textlink small", text: "Show in folder",
       onclick: () => invoke("show_problem", { name: problemsFor, path: p.path }).then(() => problemsError(null), problemsError) }));
   }
+  // A run that stopped for want of a sign-in: go straight to the sign-in screen.
+  if (p.kind === "stopped" && /^Not signed in to /.test(p.message)) {
+    actions.append(el("button", { class: "textlink small", text: "Sign in", onclick: () => {
+      $("problems-dialog").close();
+      $("menu-addservice").click();
+    } }));
+  }
   if (p.lasting) {
     actions.append(el("button", { class: "textlink small", text: "Dismiss", onclick: () => dismissProblems(p.kind, p.path) }));
   }
@@ -1995,7 +2022,9 @@ function updateAddHints() {
   const sharecraft = addService === "sharecraft";
   $("add-merge-wrap").hidden = mode !== "sync";
   // The Microsoft sign-in may be read-only; a ShareCraft library says for itself.
-  $("add-readonly").hidden = sharecraft || mode === "archive" || state.can_write;
+  // Shown only when the address is, or may yet be, a Microsoft one.
+  const microsoftish = addService === "sharepoint" || (addService === null && state.microsoft_signed_in);
+  $("add-readonly").hidden = sharecraft || !microsoftish || mode === "archive" || state.can_write;
   // Ingest is not offered for ShareCraft yet.
   $("add-ingest").hidden = sharecraft;
   if (sharecraft && mode === "ingest") document.querySelector("input[name=add-mode][value=archive]").checked = true;
@@ -2004,16 +2033,17 @@ function updateAddHints() {
 // What the typed address is, and for a ShareCraft server, the library picked from it.
 let addService = null; // "sharepoint" or "sharecraft" once the address reads well
 let addHost = "";
+let addKey = "";
 let addChosen = null;
 let addAsked = 0;
 let addTimer = null;
 
-function signedInTo(host) {
-  return (state.sharecraft || []).some((s) => serverHost(s.server) === host);
+function signedInTo(typed) {
+  return (state.sharecraft || []).some((s) => serverKey(s.server) === serverKey(typed));
 }
 
 // Says what the address is as it is typed, and for ShareCraft offers the next step.
-async function addAddressChanged() {
+async function addAddressChanged(autoLoad = true) {
   const typed = $("add-address").value.trim();
   const ask = ++addAsked;
   let service = null, host = "";
@@ -2026,19 +2056,21 @@ async function addAddressChanged() {
   }
   if (ask !== addAsked) return;
   // The same server again: keep the libraries and the choice already made.
-  if (service === addService && host === addHost) return;
+  const key = serverKey(typed);
+  if (service === addService && key === addKey) return;
   addService = service;
   addHost = host;
+  addKey = key;
   addChosen = null;
   $("add-libraries").hidden = true;
   $("add-lib-list").replaceChildren();
   $("add-found").hidden = true;
   const sharecraft = service === "sharecraft";
-  $("add-signin").hidden = !sharecraft || signedInTo(host);
+  $("add-signin").hidden = !sharecraft || signedInTo(typed);
   $("add-signin-text").textContent = `This computer is not signed in to ${host}.`;
   $("add-check").textContent = sharecraft ? "Show libraries" : "Check";
-  if (sharecraft && signedInTo(host)) addLoadLibraries();
   updateAddHints();
+  if (autoLoad && sharecraft && signedInTo(typed)) addLoadLibraries();
 }
 $("add-address").addEventListener("input", () => {
   clearTimeout(addTimer);
@@ -2120,6 +2152,7 @@ function openAdd() {
   $("add-error").hidden = true;
   addService = null;
   addHost = "";
+  addKey = "";
   addChosen = null;
   addAsked++;
   $("add-signin").hidden = true;
@@ -2156,10 +2189,10 @@ $("add-check").addEventListener("click", async () => {
   $("add-check").disabled = true;
   // The button may be pressed before the address has been read.
   clearTimeout(addTimer);
-  await addAddressChanged();
+  await addAddressChanged(false);
   if (addService === "sharecraft") {
     $("add-check").disabled = false;
-    if (signedInTo(addHost)) await addLoadLibraries();
+    if (signedInTo($("add-address").value)) await addLoadLibraries();
     else $("add-signin").hidden = false;
     return;
   }
@@ -2180,7 +2213,7 @@ $("add-form").addEventListener("submit", async (ev) => {
   $("add-submit").disabled = true;
   try {
     clearTimeout(addTimer);
-    await addAddressChanged();
+    await addAddressChanged(false);
     let yes = false;
     if (addService === "sharecraft") {
       if (!addChosen) throw "choose a library from the list; press Show libraries to see them";

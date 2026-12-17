@@ -929,13 +929,26 @@ async fn check_library(address: String) -> Result<LibraryView, String> {
     .await
 }
 
+/// The core's "not signed in" text names a command line command; in the app the person
+/// signs in from the account menu.
+fn app_signin_text(said: &str) -> String {
+    match said.strip_prefix("Not signed in to ") {
+        Some(rest) => {
+            let server = rest.split(". Run:").next().unwrap_or(rest);
+            let host = server.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/');
+            format!("Not signed in to {host}. Use the account menu, Sign in to another service.")
+        }
+        None => said.to_string(),
+    }
+}
+
 /// The libraries a ShareCraft server lets this person open, for the picker.
 #[tauri::command]
 async fn sharecraft_libraries(server: String) -> Result<Vec<drivecraft::sharecraft::LibraryInfo>, String> {
     local(move || async move {
         let home = Home::locate()?;
         let server = drivecraft::site::sharecraft_server(&server)?;
-        let key = home.sharecraft_signin(server.as_str())?.key;
+        let key = home.sharecraft_signin(server.as_str()).map_err(|e| anyhow!(app_signin_text(&format!("{e:#}"))))?.key;
         let remote = drivecraft::sharecraft::ShareCraftRemote::new(server.clone(), key);
         remote
             .libraries()
@@ -1071,8 +1084,12 @@ async fn open_connection(name: String, target: String) -> Result<(), String> {
                 open::that(&c.local_path)?;
             }
             "library" => {
-                // Only ever a SharePoint address recorded when the library was connected.
-                if !c.web_url.starts_with("https://") {
+                // Only ever the address recorded when the library was connected. A
+                // ShareCraft server on the owner's own network may be plain http. The
+                // sync API gives no page address for a library, so this is the server.
+                let ok = c.web_url.starts_with("https://")
+                    || (c.service == Service::ShareCraft && c.web_url.starts_with("http://"));
+                if !ok {
                     bail!("the recorded library address is not a web address");
                 }
                 open::that(&c.web_url)?;
@@ -1323,7 +1340,9 @@ async fn run_sync(app: AppHandle, name: String, opts: Options) -> Finished {
                 graph.set_event_hook(show.clone());
                 AnyRemote::Graph(graph)
             }
-            None => AnyRemote::ShareCraft(home.sharecraft_remote(&conn)?),
+            None => AnyRemote::ShareCraft(
+                home.sharecraft_remote(&conn).map_err(|e| anyhow!(app_signin_text(&format!("{e:#}"))))?,
+            ),
         };
         let tell = {
             let (emitter, name) = (emitter.clone(), conn_name.clone());
