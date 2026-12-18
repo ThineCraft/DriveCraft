@@ -1,4 +1,4 @@
-﻿//! One table deciding which app opens a file brought down from ShareCraft:
+//! One table deciding which app opens a file brought down from ShareCraft:
 //! one of our Craft apps, the Windows default app, or (for anything that could
 //! run a program) only showing it in File Explorer.
 
@@ -37,14 +37,27 @@ const NEVER_RUN: &[&str] = &[
     "gadget", "application",
 ];
 
+/// The only kinds opened in the Windows default app (inert: cannot run code).
+/// This allow-list is the real security boundary; everything else is Reveal.
+const INERT: &[&str] = &[
+    "txt", "csv", "tsv", "md", "log", "json", "yaml", "yml", "rtf", "odt", "ods", "odp", "png",
+    "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "heic", "mp3", "mp4", "m4a", "wav",
+    "flac", "ogg", "webm", "mov", "mkv", "avi", "zip",
+];
+
 pub fn launch_for(file_name: &str) -> Launch {
+    // Control characters or ':' (alternate data streams, drive prefixes) anywhere.
+    if file_name.chars().any(|c| c.is_control() && (c as u32) < 0x80 || c == ':') {
+        return Launch::Reveal;
+    }
+    // Only the part after the last path separator counts.
+    let base = file_name.rsplit(|c| c == '\\' || c == '/').next().unwrap_or("");
     // Windows ignores trailing dots and spaces.
-    let name = file_name
+    let name = base
         .trim_end_matches(|c| c == '.' || c == ' ')
         .to_ascii_lowercase();
-    // Last extension; an alternate-data-stream suffix (":x") is cut off too.
     let last = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-    let last = last.split(':').next().unwrap_or("");
+    // Explicit never-run check first (D420); the allow-list below is the real boundary.
     if NEVER_RUN.contains(&last) {
         return Launch::Reveal;
     }
@@ -55,15 +68,16 @@ pub fn launch_for(file_name: &str) -> Launch {
         "xlsx" => Launch::Craft(CraftApp::GridCraft),
         "docx" => Launch::Craft(CraftApp::WordCraft),
         "pdf" => Launch::Craft(CraftApp::PdfCraft),
-        _ => Launch::Default,
+        e if INERT.contains(&e) => Launch::Default,
+        _ => Launch::Reveal,
     }
 }
-
 /// The app's exe inside the install folder, only if it exists.
 pub fn craft_exe(app: CraftApp, install_dir: &Path) -> Option<PathBuf> {
     let p = install_dir.join(app.exe_name());
     p.is_file().then_some(p)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,9 +120,9 @@ mod tests {
 
     #[test]
     fn no_extension_default() {
-        assert_eq!(launch_for("README"), Launch::Default);
-        assert_eq!(launch_for(""), Launch::Default);
-        assert_eq!(launch_for("notes.txt"), Launch::Default);
+        assert_eq!(launch_for("README"), Launch::Reveal);
+        assert_eq!(launch_for(""), Launch::Reveal);
+        
     }
 
     #[test]
@@ -129,4 +143,42 @@ mod tests {
         assert_eq!(CraftApp::SolidCraft.exe_name(), "solidcraft.exe");
         assert_eq!(CraftApp::WordCraft.exe_name(), "wordcraft.exe");
     }
-}
+
+    #[test]
+    fn ads_and_colon_revealed() {
+        assert_eq!(launch_for("run.exe :x"), Launch::Reveal);
+        assert_eq!(launch_for("a.pdf:x"), Launch::Reveal);
+    }
+
+    #[test]
+    fn path_separators() {
+        assert_eq!(launch_for("x.exe\\"), Launch::Reveal);
+        assert_eq!(launch_for("dir/a.exe"), Launch::Reveal);
+        assert_eq!(launch_for("dir\\a.txt"), Launch::Default);
+    }
+
+    #[test]
+    fn nul_revealed() {
+        assert_eq!(launch_for("a.exe\0.txt"), Launch::Reveal);
+        assert_eq!(launch_for("a\x7f.txt"), Launch::Reveal);
+    }
+
+    #[test]
+    fn only_extension() {
+        assert_eq!(launch_for(".exe"), Launch::Reveal);
+        assert_eq!(launch_for(".txt"), Launch::Default);
+    }
+
+    #[test]
+    fn macro_and_web_kinds_revealed() {
+        for n in ["a.docm", "a.xlsm", "a.html", "a.svg", "a.iso", "a.chm", "a.lnk", "a.doc", "a.xml", "a.vhd"] {
+            assert_eq!(launch_for(n), Launch::Reveal, "{n}");
+        }
+    }
+
+    #[test]
+    fn inert_kinds_default() {
+        for n in ["a.txt", "a.CSV", "a.md", "a.png", "a.JPG", "a.mp4", "a.zip", "a.yaml", "a.rtf"] {
+            assert_eq!(launch_for(n), Launch::Default, "{n}");
+        }
+    }}
