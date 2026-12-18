@@ -1,4 +1,4 @@
-﻿use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use drivecraft::any_remote::AnyRemote;
 use drivecraft::auth::{self, Authenticator};

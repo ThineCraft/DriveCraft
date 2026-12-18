@@ -1,4 +1,4 @@
-﻿//! Connecting ShareCraft libraries from the command line, against the stand-in server.
+//! Connecting ShareCraft libraries from the command line, against the stand-in server.
 //! The real `drivecraft` program is run, with its own data folder.
 
 mod common;
@@ -432,4 +432,108 @@ async fn open_link_unknown_verb() {
     assert_ne!(code, 0);
     assert!(err.contains("Update DriveCraft"), "{err}");
     assert!(fake.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_link_renamed_on_server_reveals() {
+    let fake = FakeShareCraft::start().await;
+    let id = fake.put("a.exe", b"MZ");
+    let pc = Pc::signed_in_to(&fake);
+    let server = fake.server.uri();
+    let folder = pc.folder("sync");
+    let (code, out, err) = pc.run(&["connect", &server, "--library", "Main/Documents", "--folder", folder.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let (code, out, err) = pc.run(&["sync", "--no-seed"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(folder.join("a.exe").is_file());
+    // Renamed on the server; the synced copy on this PC is still a.exe.
+    fake.rename("a.exe", "a.txt");
+    let (code, out, err, path) = open_it(&pc, &open_link_arg(server.trim_end_matches('/'), LIBRARY, &id, "a.txt"));
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(path.unwrap().ends_with("a.exe"));
+    assert!(out.contains("launch: reveal"), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_then_connect() {
+    let fake = FakeShareCraft::start().await;
+    let id = fake.put("q.txt", b"quarterly");
+    let pc = Pc::signed_in_to(&fake);
+    let server = fake.server.uri();
+    let link = open_link_arg(server.trim_end_matches('/'), LIBRARY, &id, "q.txt");
+    let (code, out, err, opened) = open_it(&pc, &link);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let opened = opened.unwrap();
+
+    // Unsent changes in an opened file: connect refuses, in plain words, and changes nothing.
+    std::fs::write(&opened, "my edit, longer than before").unwrap();
+    let folder = pc.folder("sync");
+    let args = ["connect", server.as_str(), "--library", "Main/Documents", "--folder", folder.to_str().unwrap()];
+    let (code, _, err) = pc.run(&args);
+    assert_eq!(code, 2);
+    assert!(err.contains("not been sent") || err.contains("unsent"), "{err}");
+    assert_eq!(pc.catalog().connections().unwrap().len(), 1);
+
+    // Sent (by opening again), then connect works and the opened-only one is gone.
+    let (code, out, err, _) = open_it(&pc, &link);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let (code, out, err) = pc.run(&args);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let all = pc.catalog().connections().unwrap();
+    assert_eq!(all.len(), 1);
+    assert!(!all[0].opened_only);
+    assert!(opened.is_file(), "the opened file is left on disk");
+
+    // Later links use the synced copy.
+    let (code, out, err, path) = open_it(&pc, &link);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(path.unwrap().starts_with(&folder));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_link_matches_library_id_ignoring_case() {
+    let fake = FakeShareCraft::start().await;
+    let id = fake.put("q.txt", b"quarterly");
+    let pc = Pc::signed_in_to(&fake);
+    let server = fake.server.uri();
+    let folder = pc.folder("sync");
+    let (code, out, err) = pc.run(&["connect", &server, "--library", "Main/Documents", "--folder", folder.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let (code, out, err) = pc.run(&["sync", "--no-seed"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let upper = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAA1";
+    let db = rusqlite::Connection::open(pc.home.path().join("catalog.db")).unwrap();
+    db.execute("UPDATE connections SET drive_id = ?", [upper]).unwrap();
+    drop(db);
+
+    let (code, out, err, path) = open_it(&pc, &open_link_arg(server.trim_end_matches('/'), &upper.to_lowercase(), &id, "q.txt"));
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(path.unwrap().starts_with(&folder));
+    assert_eq!(pc.catalog().connections().unwrap().len(), 1);
+    assert!(!opened_root(&pc).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_link_server_variant_matches_sign_in() {
+    let fake = FakeShareCraft::start().await;
+    let id = fake.put("q.txt", b"x");
+    let pc = Pc::signed_in_to(&fake);
+    // A trailing slash and an upper-case scheme still name the signed-in server.
+    let server = format!("{}/", fake.server.uri().replacen("http://", "HTTP://", 1));
+    let (code, out, err, path) = open_it(&pc, &open_link_arg(&server, LIBRARY, &id, "q.txt"));
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(path.unwrap().is_file());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_link_waits_for_a_running_sync() {
+    let fake = FakeShareCraft::start().await;
+    let id = fake.put("q.txt", b"x");
+    let pc = Pc::signed_in_to(&fake);
+    let held = std::fs::File::create(pc.home.path().join("sync.lock")).unwrap();
+    held.try_lock().unwrap();
+    let (code, _, err, _) = open_it(&pc, &open_link_arg(fake.server.uri().trim_end_matches('/'), LIBRARY, &id, "q.txt"));
+    assert_ne!(code, 0);
+    assert!(err.contains("try opening the file again in a moment") || err.contains("in a moment"), "{err}");
+    assert!(pc.catalog().connections().unwrap().is_empty());
 }

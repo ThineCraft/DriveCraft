@@ -1,4 +1,4 @@
-﻿//! Where DriveCraft keeps its settings, saved sign-in and catalog on this machine,
+//! Where DriveCraft keeps its settings, saved sign-in and catalog on this machine,
 //! and the operations the command line and the desktop app both perform on them.
 
 use crate::any_remote::AnyRemote;
@@ -371,7 +371,7 @@ pub fn folder_name(s: &str) -> String {
     if n.is_empty() { "library".into() } else { n }
 }
 
-fn overlapping<'c>(all: &'c [Connection], folder: &Path) -> Option<&'c Connection> {
+pub(crate) fn overlapping<'c>(all: &'c [Connection], folder: &Path) -> Option<&'c Connection> {
     all.iter().find(|o| folder.starts_with(&o.local_path) || o.local_path.starts_with(folder))
 }
 
@@ -426,7 +426,9 @@ pub async fn connect_sharecraft(
 
     let cat = home.catalog()?;
     let existing = cat.connections()?;
-    if let Some(c) = existing.iter().find(|c| c.service == Service::ShareCraft && c.drive_id == lib.id && server_of(c) == server) {
+    // A library that only keeps files opened from links is not a connection of the library.
+    let same = |c: &Connection| c.service == Service::ShareCraft && c.drive_id.eq_ignore_ascii_case(&lib.id) && server_of(c) == server;
+    if let Some(c) = existing.iter().find(|c| same(c) && !c.opened_only) {
         bail!("{}/{} is already connected as '{}'", lib.site, lib.name, c.name);
     }
 
@@ -459,7 +461,14 @@ pub async fn connect_sharecraft(
     if cat.connection(&name)?.is_some() {
         bail!("a connection named '{name}' already exists; choose another name");
     }
-    if let Some(other) = overlapping(&existing, &folder) {
+    let kept_opened: Vec<&Connection> = existing.iter().filter(|c| same(c) && c.opened_only).collect();
+    for k in &kept_opened {
+        if cat.opened_files(k.id)?.iter().any(|f| f.unsent) {
+            bail!("Some files you opened from {}/{} have changes that have not been sent to ShareCraft yet. Open them again from ShareCraft so they are sent, then connect the library.", lib.site, lib.name);
+        }
+    }
+    let others: Vec<Connection> = existing.iter().filter(|c| !kept_opened.iter().any(|k| k.id == c.id)).cloned().collect();
+    if let Some(other) = overlapping(&others, &folder) {
         bail!("{} overlaps the folder of the connection '{}'", folder.display(), other.name);
     }
     let has_files = folder_has_files(&folder);
@@ -484,6 +493,11 @@ pub async fn connect_sharecraft(
             Some(ask) if !ask(&lib) => bail!("Not connected."),
             Some(_) => {}
         }
+    }
+
+    // The files opened from links stay on disk; the synced copy takes over from here.
+    for k in &kept_opened {
+        cat.remove_connection(k.id)?;
     }
 
     // One write: a connection is never seen without its read-only flag.

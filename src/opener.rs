@@ -1,4 +1,4 @@
-﻿//! Opening a file from a `drivecraft:open?...` link: find it on the ShareCraft server with
+//! Opening a file from a `drivecraft:open?...` link: find it on the ShareCraft server with
 //! DriveCraft's own sign-in, bring it down (the synced copy when that library is already
 //! connected, otherwise a copy kept in step in the "opened files" folder), and decide which
 //! app should open it.
@@ -82,6 +82,16 @@ pub fn launch_decision(server_name: &str, install_dir: &Path) -> Launch {
     }
 }
 
+/// The safer of two decisions: Reveal, then Default, then a Craft app.
+fn stricter(a: Launch, b: Launch) -> Launch {
+    let rank = |l: Launch| match l {
+        Launch::Reveal => 0,
+        Launch::Default => 1,
+        Launch::Craft(_) => 2,
+    };
+    if rank(b) < rank(a) { b } else { a }
+}
+
 /// The name the CLI prints for a launch decision.
 pub fn launch_word(l: Launch) -> &'static str {
     match l {
@@ -141,8 +151,6 @@ pub async fn open_link(home: &Home, link: &OpenLink, now: i64) -> Result<Opened,
     if item.kind != ItemKind::File || item.is_root {
         return Err(OpenError::Folder);
     }
-    // The server's name for the file decides, never the name in the link.
-    let launch = launch_decision(&item.name, &install_dir());
 
     let cat = home.catalog()?;
     let _lock = home.sync_lock().map_err(|_| {
@@ -150,7 +158,7 @@ pub async fn open_link(home: &Home, link: &OpenLink, now: i64) -> Result<Opened,
     })?;
     let existing = cat.connections().map_err(other)?;
     let connected = existing.iter().find(|c| {
-        c.service == Service::ShareCraft && !c.opened_only && c.drive_id == link.library && c.web_url.trim_end_matches('/') == server
+        c.service == Service::ShareCraft && !c.opened_only && c.drive_id.eq_ignore_ascii_case(&link.library) && c.web_url.trim_end_matches('/') == server
     });
 
     let (path, read_only, conn_id) = match connected {
@@ -181,6 +189,14 @@ pub async fn open_link(home: &Home, link: &OpenLink, now: i64) -> Result<Opened,
             }
             (path, conn.read_only, conn.id)
         }
+    };
+    // The server's name decides, never the link's. The file actually opened is judged too:
+    // when its name here differs from the server's (renamed since the last sync), only reveal it.
+    let local_name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let launch = if local_name.eq_ignore_ascii_case(&item.name) {
+        stricter(launch_decision(&item.name, &install_dir()), launch_decision(&local_name, &install_dir()))
+    } else {
+        Launch::Reveal
     };
     Ok(Opened { path, read_only, launch, conn_id })
 }
@@ -217,7 +233,7 @@ async fn opened_connection(
 ) -> Result<Connection, OpenError> {
     if let Some(c) = existing
         .iter()
-        .find(|c| c.service == Service::ShareCraft && c.opened_only && c.drive_id == link.library && c.web_url.trim_end_matches('/') == server)
+        .find(|c| c.service == Service::ShareCraft && c.opened_only && c.drive_id.eq_ignore_ascii_case(&link.library) && c.web_url.trim_end_matches('/') == server)
     {
         return Ok(c.clone());
     }
@@ -240,6 +256,9 @@ async fn opened_connection(
     let mut name = format!("Opened files: {}/{} ({host})", lib.site, lib.name);
     if cat.connection(&name).map_err(other)?.is_some() {
         name = format!("{name} {}", lib.id);
+    }
+    if let Some(other_conn) = home::overlapping(existing, &folder) {
+        return Err(OpenError::Refused(format!("{} overlaps the folder of the connection '{}', so the file was not opened.", folder.display(), other_conn.name)));
     }
     std::fs::create_dir_all(&folder).map_err(other)?;
     cat.add_connection_with(
