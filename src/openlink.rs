@@ -150,13 +150,13 @@ pub fn parse(arg: &str) -> Result<OpenLink, LinkError> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn origin_shows_punycode_host_and_port_only() {
         let l = parse("drivecraft:open?server=https%3A%2F%2Fb%C3%BCcher.example%3A8443&library=L&item=I&name=https%3A%2F%2Fevil.test").unwrap();
         assert_eq!(origin_of(&l.server), "https://xn--bcher-kva.example:8443");
     }
-
-    use super::*;
 
     const LINK: &str = "drivecraft:open?server=https%3A%2F%2Fshare.example.com&library=lib_1&item=It-em9&name=Q3%20report.xlsx";
 

@@ -17,6 +17,18 @@ pub fn unregister(root: &str) -> Result<()> {
     imp::unregister(root)
 }
 
+/// Remove the registration only when it points at `app_exe` (compared without regard to
+/// case), so another install's registration is left alone. Gives back whether it removed.
+pub fn unregister_if_ours(root: &str, app_exe: &Path) -> Result<bool> {
+    let ours = app_exe.to_string_lossy().to_lowercase();
+    match registered_command(root) {
+        Some(c) if !ours.is_empty() && c.to_lowercase().contains(&ours) => {
+            unregister(root)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
 /// The `shell\open\command` value, if registered.
 pub fn registered_command(root: &str) -> Option<String> {
     imp::registered_command(root)
@@ -151,5 +163,17 @@ mod tests {
         assert!(imp::get_text(&r.0, "").is_none());
         // Removing again is fine.
         unregister(&r.0).unwrap();
+    }
+
+    #[test]
+    fn unregister_if_ours_leaves_another_program_alone() {
+        let r = TestRoot::new();
+        register(Path::new(r"C:\Other\app.exe"), &r.0).unwrap();
+        assert!(!unregister_if_ours(&r.0, Path::new(r"C:\Mine\app.exe")).unwrap());
+        assert!(registered_command(&r.0).is_some());
+        assert!(unregister_if_ours(&r.0, Path::new(r"c:\other\APP.exe")).unwrap());
+        assert!(registered_command(&r.0).is_none());
+        // Nothing registered: nothing to do.
+        assert!(!unregister_if_ours(&r.0, Path::new(r"C:\Mine\app.exe")).unwrap());
     }
 }

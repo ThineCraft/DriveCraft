@@ -84,8 +84,8 @@
 
   // Files kept from "Open in desktop" links (the second has changes not sent yet).
   const opened = [
-    { name: "Budget model.xlsx", folder: "C:\\Users\\you\\ShareCraft opened files\\contoso.sharecraft.io\\Operations\\Documents\\Finance", path: "C:\\Users\\you\\ShareCraft opened files\\contoso.sharecraft.io\\Operations\\Documents\\Finance\\Budget model.xlsx", unsent: false, opened_at: now - 3600 },
-    { name: "Site notes.docx", folder: "C:\\Users\\you\\ShareCraft opened files\\contoso.sharecraft.io\\Operations\\Field Notes", path: "C:\\Users\\you\\ShareCraft opened files\\contoso.sharecraft.io\\Operations\\Field Notes\\Site notes.docx", unsent: true, opened_at: now - 86400 },
+    { name: "Budget model.xlsx", where: "contoso.sharecraft.io · Documents · Finance", folder: "C:\\Users\\you\\ShareCraft opened files\\contoso.sharecraft.io\\Operations\\Documents\\Finance", path: "C:\\Users\\you\\ShareCraft opened files\\contoso.sharecraft.io\\Operations\\Documents\\Finance\\Budget model.xlsx", unsent: false, opened_at: now - 3600 },
+    { name: "Site notes.docx", where: "contoso.sharecraft.io · Field Notes", folder: "C:\\Users\\you\\ShareCraft opened files\\contoso.sharecraft.io\\Operations\\Field Notes", path: "C:\\Users\\you\\ShareCraft opened files\\contoso.sharecraft.io\\Operations\\Field Notes\\Site notes.docx", unsent: true, opened_at: now - 86400 },
   ];
   const handlers = {
     async get_state() {
@@ -109,9 +109,10 @@
       if (f.unsent) throw "this file has unsent changes on this computer, so it is still kept";
       opened.splice(opened.indexOf(f), 1);
     },
-    async open_link_question() { return new URLSearchParams(location.search).get("openlink") !== null && !data.openAnswered ? "https://files.example.org:8443" : null; },
-    async open_link_declined() { data.openAnswered = true; },
-    async open_link_sign_in() { await wait(900); data.openAnswered = true; data.sharecraft.push({ server: "https://files.example.org:8443", name: "Alex Morgan" }); },    async list_problems({ name }) { return JSON.parse(JSON.stringify(problems[name] || [])); },
+    async open_link_question() { return new URLSearchParams(location.search).get("openlink") !== null && !data.openAnswered ? { origin: "https://files.example.org:8443", token: "mock-token" } : null; },
+    async open_link_declined({ token }) { if (token === "mock-token") data.openAnswered = true; },
+    async open_link_sign_in({ token }) {
+      if (token !== "mock-token") throw "That question is no longer waiting."; await wait(900); data.openAnswered = true; data.sharecraft.push({ server: "https://files.example.org:8443", name: "Alex Morgan" }); },    async list_problems({ name }) { return JSON.parse(JSON.stringify(problems[name] || [])); },
     async dismiss_problems({ name, kind, path }) {
       problems[name] = (problems[name] || []).filter((p) => !p.lasting || (kind && !(p.kind === kind && p.path === path)));
     },
