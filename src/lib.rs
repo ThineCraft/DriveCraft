@@ -19,6 +19,7 @@ pub mod sharecraft_auth;
 pub mod any_remote;
 pub mod hashing;
 pub mod apptable;
+pub mod linkreg;
 pub mod openlink;
 pub mod opener;
 pub mod synclink;

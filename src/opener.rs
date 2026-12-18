@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 /// A file brought down and ready to open.
 #[derive(Debug, Clone)]
 pub struct Opened {
+    /// The file's name in ShareCraft (never the link's display name).
+    pub name: String,
     pub path: PathBuf,
     pub read_only: bool,
     pub launch: Launch,
@@ -198,7 +200,7 @@ pub async fn open_link(home: &Home, link: &OpenLink, now: i64) -> Result<Opened,
     } else {
         Launch::Reveal
     };
-    Ok(Opened { path, read_only, launch, conn_id })
+    Ok(Opened { name: item.name.clone(), path, read_only, launch, conn_id })
 }
 
 async fn run_engine(cat: &Catalog, remote: &ShareCraftRemote, conn: &Connection) -> Result<(), OpenError> {

@@ -70,6 +70,13 @@ fn clean_name(raw: &str) -> Option<String> {
     if capped.is_empty() { None } else { Some(capped.to_string()) }
 }
 
+/// The server as a person is asked about it: scheme, host (punycode, as the URL parser makes
+/// it) and port. Never the link's own text or display name.
+pub fn origin_of(server: &url::Url) -> String {
+    let port = server.port().map(|p| format!(":{p}")).unwrap_or_default();
+    format!("{}://{}{}", server.scheme(), server.host_str().unwrap_or(""), port)
+}
+
 pub fn is_open_link(arg: &str) -> bool {
     arg.len() > SCHEME.len()
         && arg.is_char_boundary(SCHEME.len())
@@ -143,6 +150,12 @@ pub fn parse(arg: &str) -> Result<OpenLink, LinkError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn origin_shows_punycode_host_and_port_only() {
+        let l = parse("drivecraft:open?server=https%3A%2F%2Fb%C3%BCcher.example%3A8443&library=L&item=I&name=https%3A%2F%2Fevil.test").unwrap();
+        assert_eq!(origin_of(&l.server), "https://xn--bcher-kva.example:8443");
+    }
+
     use super::*;
 
     const LINK: &str = "drivecraft:open?server=https%3A%2F%2Fshare.example.com&library=lib_1&item=It-em9&name=Q3%20report.xlsx";
