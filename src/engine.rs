@@ -588,7 +588,7 @@ impl<'a, R: Remote> Engine<'a, R> {
     async fn try_seed(&mut self) -> bool {
         let Some(dir) = self.opts.seed_dir.clone() else { return false };
         let fresh = self.conn.delta_link.is_none() && self.conn.cursor.is_none() && !self.conn.resyncing;
-        if !fresh || self.opts.dry_run {
+        if !fresh || self.opts.dry_run || self.conn.opened_only {
             return false;
         }
         match crate::seed::fetch(self.cat, self.remote, &self.conn, &dir).await {
@@ -864,7 +864,8 @@ impl<'a, R: Remote> Engine<'a, R> {
     /// the chain, so that the file can be placed. An unreadable one leaves the file
     /// unplaced, as for anything inside a part of the library not synchronized.
     async fn fetch_unknown_parents(&mut self) -> Result<()> {
-        if self.opts.dry_run || self.conn.service != Service::ShareCraft {
+        // (An opened-only connection knows its folders already and ignores all others.)
+        if self.opts.dry_run || self.conn.service != Service::ShareCraft || self.conn.opened_only {
             return Ok(());
         }
         let mut tried: HashSet<String> = HashSet::new();
@@ -897,7 +898,7 @@ impl<'a, R: Remote> Engine<'a, R> {
     /// by a role change, say) is found. The listing replaces the bookmark only when it
     /// completes, and only then are the items it lacks judged.
     fn full_relist_if_due(&mut self) -> Result<()> {
-        if self.opts.dry_run || self.conn.service != Service::ShareCraft {
+        if self.opts.dry_run || self.conn.service != Service::ShareCraft || self.conn.opened_only {
             return Ok(());
         }
         if self.conn.delta_link.is_none() || self.conn.cursor.is_some() || self.conn.resyncing {
@@ -920,6 +921,10 @@ impl<'a, R: Remote> Engine<'a, R> {
     /// list each with everything beneath it, and judge what is known there against that.
     /// A listing that fails part-way changes nothing.
     async fn relist_folders(&mut self) -> Result<()> {
+        // Listing a folder would bring in the rest of the library.
+        if self.conn.opened_only {
+            return Ok(());
+        }
         for folder in self.cat.relist_pending(self.id())? {
             // An earlier listing may have covered this one already.
             if !self.cat.remote_get(self.id(), &folder.id)?.is_some_and(|f| f.relist && !f.deleted) {
@@ -1669,6 +1674,14 @@ impl<'a, R: Remote> Engine<'a, R> {
             .into_iter()
             .filter(|l| !seen.contains(&l.id))
             .collect();
+
+        // Only the opened files are kept: whatever else is in the folder is never sent, and
+        // nothing is deleted from the library because it is missing here.
+        if self.conn.opened_only {
+            new_dirs.clear();
+            new_files.clear();
+            missing.clear();
+        }
 
         // A file that vanished and one that appeared with the same content is a move.
         let mut moves: Vec<(LocalRow, String, Stat)> = Vec::new();

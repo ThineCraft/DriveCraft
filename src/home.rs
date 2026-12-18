@@ -485,6 +485,7 @@ pub async fn connect_sharecraft(
         Service::ShareCraft,
         crate::remote::HashKind::Sha256,
         lib.read_only,
+        false,
     )?;
     Ok(ShareCraftConnected { connection, library: lib, folder_had_files: has_files })
 }

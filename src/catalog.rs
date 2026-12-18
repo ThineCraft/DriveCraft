@@ -68,6 +68,9 @@ pub struct Connection {
     pub read_only: bool,
     /// When the library was last listed in full (Unix seconds); `None` if never recorded.
     pub last_full: Option<i64>,
+    /// Keeps only the single files a person opened from the library (see 	rack_opened),
+    /// never the rest of it, on either side.
+    pub opened_only: bool,
 }
 
 /// What a folder listing changed in the catalog.
@@ -89,6 +92,16 @@ pub struct LocalRow {
     pub mtime_ns: i64,
     pub ctag: Option<String>,
     pub hash: Option<String>,
+}
+
+/// One file kept by an opened-only connection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenedFile {
+    pub item_id: String,
+    pub rel_path: String,
+    pub opened_at: i64,
+    /// Changed on this computer, or kept here after the library lost it, and not sent.
+    pub unsent: bool,
 }
 
 pub struct Catalog {
@@ -187,6 +200,15 @@ CREATE TABLE IF NOT EXISTS permissions(
   via_link INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(conn_id, item_id, seq)
 ) WITHOUT ROWID;
+-- Single files opened from a library by a connection that keeps only those (D422).
+-- rel_path is the path last known for the file, for when the library no longer says.
+CREATE TABLE IF NOT EXISTS opened_files(
+  conn_id INTEGER NOT NULL,
+  item_id TEXT NOT NULL,
+  opened_at INTEGER NOT NULL,
+  rel_path TEXT,
+  PRIMARY KEY(conn_id, item_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS perm_items(
   conn_id INTEGER NOT NULL,
   item_id TEXT NOT NULL,
@@ -218,6 +240,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // A library DriveCraft must never write to, and when it was last listed in full.
     ("connections", "read_only", "INTEGER NOT NULL DEFAULT 0"),
     ("connections", "last_full_at", "INTEGER"),
+    // A connection that keeps only the files opened from the library.
+    ("connections", "opened_only", "INTEGER NOT NULL DEFAULT 0"),
     // What the server said about an item: list it again with its children, it is being
     // edited live, the reason its content cannot be had now, and (with `deleted`) that it
     // went because access was lost. Not the same as `no_access`, which is the server
@@ -280,7 +304,7 @@ fn local_from_row(r: &Row) -> rusqlite::Result<LocalRow> {
     })
 }
 
-const CONN_COLS: &str = "id, name, drive_id, web_url, local_path, mode, delta_link, cursor, generation, resyncing, last_sync, perms_known, service, hash_kind, read_only, last_full_at";
+const CONN_COLS: &str = "id, name, drive_id, web_url, local_path, mode, delta_link, cursor, generation, resyncing, last_sync, perms_known, service, hash_kind, read_only, last_full_at, opened_only";
 
 fn conn_from_row(r: &Row) -> rusqlite::Result<Connection> {
     Ok(Connection {
@@ -300,6 +324,7 @@ fn conn_from_row(r: &Row) -> rusqlite::Result<Connection> {
         hash_kind: HashKind::parse(&r.get::<_, String>(13)?).unwrap_or(HashKind::QuickXor),
         read_only: r.get::<_, i64>(14)? != 0,
         last_full: r.get(15)?,
+        opened_only: r.get::<_, i64>(16)? != 0,
     })
 }
 
@@ -349,7 +374,7 @@ impl Catalog {
         service: Service,
         hash_kind: HashKind,
     ) -> Result<Connection> {
-        self.add_connection_with(name, drive_id, web_url, local_path, mode, service, hash_kind, false)
+        self.add_connection_with(name, drive_id, web_url, local_path, mode, service, hash_kind, false, false)
     }
 
     /// Like `add_connection`, with the library's read-only flag stored in the same write.
@@ -364,9 +389,10 @@ impl Catalog {
         service: Service,
         hash_kind: HashKind,
         read_only: bool,
+        opened_only: bool,
     ) -> Result<Connection> {
         self.db.execute(
-            "INSERT INTO connections(name, drive_id, web_url, local_path, mode, service, hash_kind, read_only) VALUES(?,?,?,?,?,?,?,?)",
+            "INSERT INTO connections(name, drive_id, web_url, local_path, mode, service, hash_kind, read_only, opened_only) VALUES(?,?,?,?,?,?,?,?,?)",
             params![
                 name,
                 drive_id,
@@ -375,7 +401,8 @@ impl Catalog {
                 mode.as_str(),
                 service.as_str(),
                 hash_kind.as_str(),
-                read_only as i64
+                read_only as i64,
+                opened_only as i64
             ],
         )?;
         Ok(self.connection(name)?.expect("just inserted"))
@@ -418,6 +445,7 @@ impl Catalog {
         tx.execute("DELETE FROM kept_lost WHERE conn_id = ?", [id])?;
         tx.execute("DELETE FROM permissions WHERE conn_id = ?", [id])?;
         tx.execute("DELETE FROM perm_items WHERE conn_id = ?", [id])?;
+        tx.execute("DELETE FROM opened_files WHERE conn_id = ?", [id])?;
         tx.execute("DELETE FROM connections WHERE id = ?", [id])?;
         tx.commit()?;
         Ok(())
@@ -499,7 +527,12 @@ impl Catalog {
             // it again on this run, since this person may have been given access.
             let mut recheck = tx.prepare_cached("UPDATE withheld SET checked = 0 WHERE conn_id = ?1 AND id = ?2")?;
             let mut forget = tx.prepare_cached("DELETE FROM withheld WHERE conn_id = ?1 AND id = ?2")?;
+            let mut known = tx.prepare_cached("SELECT 1 FROM remote_items WHERE conn_id = ?1 AND id = ?2")?;
             for it in items {
+                // A connection that keeps only opened files hears about nothing else.
+                if conn.opened_only && !it.is_root && !known.exists(params![conn.id, it.id])? {
+                    continue;
+                }
                 if it.deleted {
                     mark_deleted.execute(params![conn.id, it.id, conn.generation, it.no_access as i64])?;
                     forget.execute(params![conn.id, it.id])?;
@@ -532,7 +565,7 @@ impl Catalog {
                 // whether it has permissions of its own.
                 tx.execute("UPDATE connections SET perms_known = 1 WHERE id = ?", [conn.id])?;
             }
-            if conn.resyncing {
+            if conn.resyncing && !conn.opened_only {
                 // A full rescan has finished: anything it did not mention no longer exists.
                 // ShareCraft does not say why: the person may have lost access instead, which
                 // is handled the same way for what has not been changed here.
@@ -785,8 +818,80 @@ impl Catalog {
         Ok(())
     }
 
-    // ---- what this person may not open ----------------------------------------
+    // ---- files opened from a library (opened_only connections) -----------------
 
+    /// Start keeping one file the person opened, with the folders above it (any order,
+    /// the library root included). Only what the catalog lacks is recorded, as the server
+    /// described it now; what it already has stays, so a newer server version of a file
+    /// already kept still comes down as a change and local edits are never overwritten.
+    /// Whatever has no copy on this computer yet is queued for the next run.
+    pub fn track_opened(&self, conn_id: i64, item: &RemoteItem, ancestors: &[RemoteItem], now: i64) -> Result<()> {
+        let conn = self.connection_by_id(conn_id)?;
+        for it in ancestors.iter().chain(std::iter::once(item)) {
+            if self.remote_get(conn_id, &it.id)?.is_none() {
+                self.upsert_remote_clean(&conn, it)?;
+            }
+            if self.local_get(conn_id, &it.id)?.is_none() && !it.is_root {
+                self.mark_dirty(conn_id, &it.id)?;
+            }
+        }
+        let rel = self.remote_get(conn_id, &item.id)?.map(|r| self.remote_path(conn_id, &r)).transpose()?.flatten();
+        self.db.execute(
+            "INSERT INTO opened_files(conn_id, item_id, opened_at, rel_path) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(conn_id, item_id) DO UPDATE SET opened_at = excluded.opened_at,
+               rel_path = COALESCE(excluded.rel_path, opened_files.rel_path)",
+            params![conn_id, item.id, now, rel],
+        )?;
+        Ok(())
+    }
+
+    /// The files kept by an opened-only connection.
+    pub fn opened_files(&self, conn_id: i64) -> Result<Vec<OpenedFile>> {
+        let conn = self.connection_by_id(conn_id)?;
+        let mut st = self
+            .db
+            .prepare("SELECT item_id, opened_at, rel_path FROM opened_files WHERE conn_id = ? ORDER BY opened_at, item_id")?;
+        let rows: Vec<(String, i64, Option<String>)> =
+            st.query_map([conn_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut out = Vec::new();
+        for (item_id, opened_at, stored) in rows {
+            let local = self.local_get(conn_id, &item_id)?;
+            let live = self.remote_get(conn_id, &item_id)?.filter(|r| !r.deleted);
+            let live_path = live.map(|r| self.remote_path(conn_id, &r)).transpose()?.flatten();
+            let rel_path = local.as_ref().map(|l| l.rel_path.clone()).or(live_path).or(stored).unwrap_or_default();
+            let on_disk = (!rel_path.is_empty()).then(|| conn.local_path.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR)));
+            let meta = on_disk.as_ref().and_then(|p| std::fs::metadata(p).ok()).filter(|m| m.is_file());
+            let unsent = match (&local, meta) {
+                // Changed here since it was last synchronized.
+                (Some(l), Some(m)) => {
+                    let mtime = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos() as i64)
+                        .unwrap_or(0);
+                    m.len() != l.size || mtime != l.mtime_ns
+                }
+                // A file no longer tracked (deleted in the library, kept here): only here.
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            out.push(OpenedFile { item_id, rel_path, opened_at, unsent });
+        }
+        Ok(out)
+    }
+
+    /// Stop keeping one opened file. Nothing on disk is touched; the folders above it stay.
+    pub fn forget_opened(&self, conn_id: i64, item_id: &str) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM opened_files WHERE conn_id = ? AND item_id = ?", params![conn_id, item_id])?;
+        tx.execute("DELETE FROM local_items WHERE conn_id = ? AND id = ?", params![conn_id, item_id])?;
+        tx.execute("DELETE FROM remote_items WHERE conn_id = ? AND id = ?", params![conn_id, item_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ---- what this person may not open ----------------------------------------
     /// The server refused this person an item. It is left alone, with no problem
     /// recorded, until the change feed mentions it again.
     pub fn mark_no_access(&self, conn_id: i64, id: &str) -> Result<()> {
