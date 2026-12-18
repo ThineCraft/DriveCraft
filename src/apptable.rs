@@ -40,9 +40,9 @@ const NEVER_RUN: &[&str] = &[
 /// The only kinds opened in the Windows default app (inert: cannot run code).
 /// This allow-list is the real security boundary; everything else is Reveal.
 const INERT: &[&str] = &[
-    "txt", "csv", "tsv", "md", "log", "json", "yaml", "yml", "rtf", "odt", "ods", "odp", "png",
-    "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "heic", "mp3", "mp4", "m4a", "wav",
-    "flac", "ogg", "webm", "mov", "mkv", "avi", "zip",
+    "txt", "csv", "tsv", "md", "log", "json", "yaml", "yml", "png", "jpg",
+    "jpeg", "gif", "bmp", "webp", "tif", "tiff", "heic", "mp3", "mp4", "m4a", "wav", "flac",
+    "ogg", "webm", "mov", "mkv", "avi",
 ];
 
 pub fn launch_for(file_name: &str) -> Launch {
@@ -178,7 +178,15 @@ mod tests {
 
     #[test]
     fn inert_kinds_default() {
-        for n in ["a.txt", "a.CSV", "a.md", "a.png", "a.JPG", "a.mp4", "a.zip", "a.yaml", "a.rtf"] {
+        for n in ["a.txt", "a.CSV", "a.md", "a.png", "a.JPG", "a.mp4", "a.yaml"] {
             assert_eq!(launch_for(n), Launch::Default, "{n}");
         }
-    }}
+    }
+
+    #[test]
+    fn container_and_office_like_kinds_revealed() {
+        for n in ["a.rtf", "a.odt", "a.ods", "a.odp", "a.zip", "a.ZIP"] {
+            assert_eq!(launch_for(n), Launch::Reveal, "{n}");
+        }
+    }
+}

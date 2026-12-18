@@ -421,6 +421,20 @@ impl<'a, R: Remote> Engine<'a, R> {
     }
 
     /// Record something that needs the user's attention.
+    /// The new file that is `gone` renamed: the same size and content. None when none is.
+    fn renamed_copy_of(&self, gone: &LocalRow, new_files: &[(String, Stat)]) -> Option<String> {
+        if gone.hash.is_some() {
+            for (rel, _) in new_files.iter().filter(|(_, st)| st.size == gone.size) {
+                if let Ok((_, h)) = hash_file(self.conn.hash_kind, &self.abs(rel)) {
+                    if gone.hash.as_deref() == Some(h.as_str()) {
+                        return Some(rel.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn problem(&mut self, kind: Kind, path: &str, watch: Option<String>, message: impl Into<String>) {
         if self.report.problems.len() == problems::MAX_LISTED {
             (self.log)(&format!(
@@ -1684,14 +1698,26 @@ impl<'a, R: Remote> Engine<'a, R> {
         // nothing is deleted from the library because it is missing here.
         if self.conn.opened_only {
             new_dirs.clear();
-            new_files.clear();
             // An opened file deleted on this computer is no longer kept; it stays in the
-            // library. (Folders above it are not touched.)
+            // library. (Folders above it are not touched.) When a new file has the same content
+            // (a rename), the person is told that this copy is not sent.
             for l in missing.drain(..).filter(|l| l.kind == ItemKind::File) {
                 if !self.opts.dry_run && !self.abs(&l.rel_path).exists() {
+                    if let Some(copy) = self.renamed_copy_of(&l, &new_files) {
+                        self.problem(
+                            Kind::NotUploaded,
+                            &copy,
+                            None,
+                            format!(
+                                "{} was renamed or saved under another name here. The copy named {copy} is not sent to ShareCraft, and {} is no longer kept in step. Open the file from ShareCraft again to keep working on it.",
+                                l.rel_path, l.rel_path
+                            ),
+                        );
+                    }
                     self.cat.forget_opened(self.id(), &l.id)?;
                 }
             }
+            new_files.clear();
         }
 
         // A file that vanished and one that appeared with the same content is a move.

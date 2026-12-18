@@ -158,7 +158,7 @@ impl Home {
     /// Like `sync_lock`, but waits for a running synchronization to finish: tries every 250 ms
     /// for up to 60 s (tests shorten this with DRIVECRAFT_LOCK_WAIT_MS), then gives up.
     pub async fn sync_lock_waiting(&self) -> Result<std::fs::File> {
-        let wait_ms = std::env::var("DRIVECRAFT_LOCK_WAIT_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(60_000);
+        let wait_ms = env_ms("DRIVECRAFT_LOCK_WAIT_MS", 60_000, 0, 60_000);
         let started = std::time::Instant::now();
         loop {
             match self.sync_lock() {
@@ -174,6 +174,15 @@ impl Home {
             tokio::time::sleep(std::time::Duration::from_millis(250.min(wait_ms.max(1)))).await;
         }
     }
+}
+
+/// A millisecond setting from the environment, kept inside `min..=max`; `default` when unset or unreadable.
+pub(crate) fn env_ms(name: &str, default: u64, min: u64, max: u64) -> u64 {
+    clamp_ms(std::env::var(name).ok().as_deref(), default, min, max)
+}
+
+pub(crate) fn clamp_ms(raw: Option<&str>, default: u64, min: u64, max: u64) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default).clamp(min, max)
 }
 
 pub fn absolute(p: &Path) -> Result<PathBuf> {
@@ -393,6 +402,34 @@ pub struct ShareCraftConnected {
     pub connection: Connection,
     pub library: LibraryInfo,
     pub folder_had_files: bool,
+    /// The folder holding the copies opened from links, when an opened-files connection of this
+    /// library was replaced by this one: they stay on disk but are no longer kept in step.
+    pub old_opened_folder: Option<PathBuf>,
+}
+
+/// A connection that only keeps files opened from links has no mode of its own to change.
+pub fn refuse_mode_change(conn: &Connection) -> Result<()> {
+    if conn.opened_only {
+        bail!("'{}' only keeps files you opened from ShareCraft links, so its mode cannot be changed. Connect the library to keep it in step.", conn.name);
+    }
+    Ok(())
+}
+
+/// Before an opened-files connection is removed: waits for a running synchronization, then
+/// refuses while any opened file in it has changes not yet sent. Returns the lock to hold
+/// until the connection is removed (None for other connections). Disk files are never touched.
+pub async fn guard_disconnect(home: &Home, cat: &crate::catalog::Catalog, conn: &Connection) -> Result<Option<std::fs::File>> {
+    if !conn.opened_only {
+        return Ok(None);
+    }
+    let lock = home.sync_lock_waiting().await.map_err(|e| match e.downcast_ref::<LockBusy>() {
+        Some(_) => anyhow!("DriveCraft is synchronizing right now. Try again in a moment."),
+        None => e,
+    })?;
+    if cat.opened_files(conn.id)?.iter().any(|f| f.unsent) {
+        bail!("Some files you opened from ShareCraft have changes that have not been sent yet. Open them again from ShareCraft so they are sent, then disconnect.");
+    }
+    Ok(Some(lock))
 }
 
 pub fn folder_name(s: &str) -> String {
@@ -459,7 +496,10 @@ pub async fn connect_sharecraft(
 
     // Held until the connection is recorded, so an open from a link cannot slip in between
     // the check for unsent files and the removal of the opened-files connection.
-    let _lock = home.sync_lock_waiting().await.map_err(|_| anyhow!("DriveCraft is synchronizing right now. Try again in a moment."))?;
+    let _lock = home.sync_lock_waiting().await.map_err(|e| match e.downcast_ref::<LockBusy>() {
+        Some(_) => anyhow!("DriveCraft is synchronizing right now. Try again in a moment."),
+        None => e,
+    })?;
     let cat = home.catalog()?;
     let existing = cat.connections()?;
     // A library that only keeps files opened from links is not a connection of the library.
@@ -548,7 +588,8 @@ pub async fn connect_sharecraft(
         lib.read_only,
         false,
     )?;
-    Ok(ShareCraftConnected { connection, library: lib, folder_had_files: has_files })
+    let old_opened_folder = kept_opened.first().map(|k| k.local_path.clone());
+    Ok(ShareCraftConnected { connection, library: lib, folder_had_files: has_files, old_opened_folder })
 }
 
 /// Find which connection a local file belongs to, its identifier on the server, and
@@ -586,6 +627,17 @@ mod tests {
             key_id: "id".into(),
             person: crate::remote::Identity { user_id: "u".into(), name: "Alex".into(), groups: None },
         }
+    }
+
+    #[test]
+    fn millisecond_settings_are_clamped() {
+        assert_eq!(clamp_ms(None, 60_000, 0, 60_000), 60_000);
+        assert_eq!(clamp_ms(Some("abc"), 60_000, 0, 60_000), 60_000);
+        assert_eq!(clamp_ms(Some("0"), 60_000, 0, 60_000), 0);
+        assert_eq!(clamp_ms(Some("999999999"), 60_000, 0, 60_000), 60_000);
+        assert_eq!(clamp_ms(Some("5"), 5_000, 100, 30_000), 100);
+        assert_eq!(clamp_ms(Some("31000"), 5_000, 100, 30_000), 30_000);
+        assert_eq!(clamp_ms(Some(" 2500 "), 5_000, 100, 30_000), 2_500);
     }
 
     #[test]

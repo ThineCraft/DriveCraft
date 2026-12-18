@@ -484,6 +484,8 @@ async fn open_then_connect() {
     assert_eq!(all.len(), 1);
     assert!(!all[0].opened_only);
     assert!(opened.is_file(), "the opened file is left on disk");
+    assert!(out.contains("no longer kept in step"), "{out}");
+    assert!(out.contains(opened_root(&pc).to_str().unwrap()), "names the folder of the old copies: {out}");
 
     // Later links use the synced copy.
     let (code, out, err, path) = open_it(&pc, &link);
@@ -633,6 +635,47 @@ async fn tidy_keeps_unsent() {
     assert!(kept[0].unsent);
 }
 #[tokio::test(flavor = "multi_thread")]
+async fn disconnect_opened_only_refused_while_unsent() {
+    let fake = FakeShareCraft::start().await;
+    let pc = Pc::signed_in_to(&fake);
+    let path = open_one(&fake, &pc, "q.txt", b"quarterly");
+    std::fs::write(&path, "an edit that is longer than the original").unwrap();
+    let name = pc.catalog().connections().unwrap()[0].name.clone();
+    let (code, _, err) = pc.run(&["disconnect", &name]);
+    assert_ne!(code, 0);
+    assert!(err.contains("not been sent") || err.contains("unsent"), "{err}");
+    assert_eq!(pc.catalog().connections().unwrap().len(), 1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "an edit that is longer than the original");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnect_opened_only_leaves_files_when_sent() {
+    let fake = FakeShareCraft::start().await;
+    let pc = Pc::signed_in_to(&fake);
+    let path = open_one(&fake, &pc, "q.txt", b"quarterly");
+    let name = pc.catalog().connections().unwrap()[0].name.clone();
+    let (code, out, err) = pc.run(&["disconnect", &name]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(pc.catalog().connections().unwrap().is_empty());
+    assert!(path.is_file(), "the file stays on disk");
+    assert!(fake.exists("q.txt"), "the server is untouched");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mode_change_refused_for_opened_only() {
+    let fake = FakeShareCraft::start().await;
+    let pc = Pc::signed_in_to(&fake);
+    open_one(&fake, &pc, "q.txt", b"quarterly");
+    let c = pc.catalog().connections().unwrap()[0].clone();
+    for m in ["sync", "archive", "ingest"] {
+        let (code, _, err) = pc.run(&["mode", &c.name, m]);
+        assert_ne!(code, 0, "{m}");
+        assert!(err.contains("opened"), "{m}: {err}");
+    }
+    assert_eq!(pc.catalog().connection(&c.name).unwrap().unwrap().mode, c.mode);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn remove_refused_while_unsent() {
     let fake = FakeShareCraft::start().await;
     let pc = Pc::signed_in_to(&fake);
@@ -744,12 +787,13 @@ async fn tidy_skips_a_file_it_cannot_delete() {
     opened_at_days_ago(&pc, 31);
     file_changed_days_ago(&pc, &stuck, 31);
     file_changed_days_ago(&pc, &other, 31);
-    // An app has the file open and lets nobody delete it.
-    let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&stuck).unwrap();
-    // The sync itself reports the file it cannot read (exit 1); tidying still goes on.
+    // An app has the file open for reading and lets nobody delete it (share read only).
+    let _held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&stuck).unwrap();
+    // The file can be read, so the sync is fine; only deleting it fails, and tidying goes on.
     let (code, out, err) = pc.run(&["sync", "--no-seed"]);
-    assert!(code <= 1, "{out}\n{err}");
-    assert!(err.contains("could not tidy") || out.contains("a.txt"), "{out}\n{err}");
+    assert_eq!(code, 0, "{out}\n{err}");
+    let said = format!("{out}\n{err}");
+    assert!(said.contains("could not tidy") && said.contains("a.txt"), "{said}");
     assert!(stuck.exists(), "the file in use stays");
     assert!(!other.exists(), "the others are still tidied");
     let conn = &pc.catalog().connections().unwrap()[0];

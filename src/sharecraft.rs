@@ -77,11 +77,7 @@ fn new_run_id() -> String {
 /// How long signing out waits for the server: 5 s. `DRIVECRAFT_KEY_REMOVE_TIMEOUT_MS`
 /// shortens it for tests.
 pub fn key_remove_timeout() -> Duration {
-    std::env::var("DRIVECRAFT_KEY_REMOVE_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(Duration::from_millis)
-        .unwrap_or(Duration::from_secs(5))
+    Duration::from_millis(crate::home::env_ms("DRIVECRAFT_KEY_REMOVE_TIMEOUT_MS", 5_000, 100, 30_000))
 }
 
 fn client() -> reqwest::Client {

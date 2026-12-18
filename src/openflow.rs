@@ -50,6 +50,22 @@ impl Pending {
     }
 }
 
+/// Servers the person said "no" to signing in to, kept for this run of the app only, so the
+/// same server is not asked about again by every later link.
+#[derive(Default)]
+pub struct Declined {
+    origins: std::collections::HashSet<String>,
+}
+
+impl Declined {
+    pub fn remember(&mut self, origin: &str) {
+        self.origins.insert(origin.to_ascii_lowercase());
+    }
+    pub fn knows(&self, origin: &str) -> bool {
+        self.origins.contains(&origin.to_ascii_lowercase())
+    }
+}
+
 /// How long the same link, or a bad link's notification, is held back.
 pub const QUIET_SECS: i64 = 5;
 
@@ -139,6 +155,17 @@ mod tests {
         assert!(t.start("b", 103));
         t.finish();
         assert!(t.start("a", 106));
+    }
+
+    #[test]
+    fn a_declined_origin_is_not_asked_again() {
+        let mut d = Declined::default();
+        assert!(!d.knows("https://share.example.com"));
+        d.remember("https://share.example.com");
+        assert!(d.knows("https://share.example.com"));
+        assert!(d.knows("HTTPS://Share.Example.com"), "case does not matter");
+        assert!(!d.knows("https://other.example.com"));
+        assert!(!d.knows("https://share.example.com:8443"), "another port is another origin");
     }
 
     #[test]

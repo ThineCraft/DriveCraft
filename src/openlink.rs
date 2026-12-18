@@ -37,7 +37,7 @@ impl fmt::Display for LinkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LinkError::UnknownVerb(v) => {
-                let shown: String = v.chars().filter(|c| !c.is_control()).take(40).collect();
+                let shown: String = v.chars().filter(|c| !is_unsafe_char(*c)).take(40).collect();
                 let what = if shown.is_empty() { "an empty request".to_string() } else { format!("\"{shown}\"") };
                 write!(
                     f,
@@ -58,13 +58,13 @@ impl OpenLink {
     }
 }
 
+/// Control characters and bidi controls: never shown to a person.
+fn is_unsafe_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}')
+}
+
 fn clean_name(raw: &str) -> Option<String> {
-    let kept: String = raw
-        .chars()
-        .filter(|c| {
-            !c.is_control() && !matches!(*c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}')
-        })
-        .collect();
+    let kept: String = raw.chars().filter(|c| !is_unsafe_char(*c)).collect();
     let capped: String = kept.trim().chars().take(255).collect();
     let capped = capped.trim();
     if capped.is_empty() { None } else { Some(capped.to_string()) }
@@ -101,6 +101,17 @@ fn origin_only(text: &str) -> Result<url::Url, LinkError> {
     }
     if (url.path() != "" && url.path() != "/") || url.query().is_some() || url.fragment().is_some() {
         return Err(LinkError::Bad("The link's server address must be just the server, with no path or extras."));
+    }
+    if url.scheme() == "http" {
+        let loopback = match url.host() {
+            Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(a)) => a.is_loopback(),
+            Some(url::Host::Ipv6(a)) => a.is_loopback(),
+            None => false,
+        };
+        if !loopback {
+            return Err(LinkError::Bad("The link's server address must use https (plain http is only allowed for this computer)."));
+        }
     }
     let mut origin = url;
     origin.set_path("");
@@ -260,6 +271,25 @@ mod tests {
         let l = parse(&format!("{BASE}&name=%20a%00b%0D%0Ac%09d%E2%80%AEexe.%E2%81%A6x%E2%80%8F%E2%80%8E%E2%81%A9%20")).unwrap();
         assert_eq!(l.display_name(), Some("abcdexe.x"));
         assert_eq!(parse(&format!("{BASE}&name=%00%E2%80%AE%20")).unwrap().display_name(), None);
+    }
+
+    #[test]
+    fn http_only_for_loopback() {
+        for s in ["http%3A%2F%2Fshare.example.com", "http%3A%2F%2F192.168.1.5%3A8080", "http%3A%2F%2Flocalhost.example.com"] {
+            match parse(&format!("drivecraft:open?server={s}&library=a&item=b")) {
+                Err(LinkError::Bad(m)) => assert!(m.contains("https"), "{s}: {m}"),
+                other => panic!("{s} should be refused: {other:?}"),
+            }
+        }
+        for s in ["http%3A%2F%2Flocalhost%3A8080", "http%3A%2F%2F127.0.0.1%3A3000", "http%3A%2F%2F%5B%3A%3A1%5D%3A8080", "https%3A%2F%2Fshare.example.com"] {
+            assert!(parse(&format!("drivecraft:open?server={s}&library=a&item=b")).is_ok(), "{s}");
+        }
+    }
+
+    #[test]
+    fn unknown_verb_strips_bidi() {
+        let e = LinkError::UnknownVerb("jo\u{202E}in\u{2066}x".into()).to_string();
+        assert!(e.contains("\"joinx\""), "{e}");
     }
 
     #[test]

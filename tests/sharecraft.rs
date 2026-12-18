@@ -933,6 +933,32 @@ async fn opened_local_delete_forgets() {
 }
 
 #[tokio::test]
+async fn opened_local_rename_is_told_to_the_person() {
+    let fake = FakeShareCraft::start().await;
+    library_of_three(&fake).await;
+    let rig = Rig::opened(&fake, "b.txt").await;
+    rig.run().await.unwrap();
+    std::fs::rename(rig.path("b.txt"), rig.path("b renamed.txt")).unwrap();
+    rig.run().await.unwrap();
+    let id = rig.conn_id();
+    assert!(rig.cat.opened_files(id).unwrap().is_empty(), "the renamed file is no longer kept");
+    let listed = rig.cat.problems(id).unwrap();
+    let said: Vec<&str> = listed.iter().map(|p| p.message.as_str()).collect();
+    assert!(
+        listed.iter().any(|p| p.path == "b renamed.txt" && p.message.contains("not sent to ShareCraft")),
+        "{said:?}"
+    );
+    assert!(fake.exists("b.txt") && !fake.exists("b renamed.txt"), "nothing is sent or deleted");
+
+    // A plain delete, with nothing new beside it, says nothing.
+    let rig = Rig::opened(&fake, "a.txt").await;
+    rig.run().await.unwrap();
+    std::fs::remove_file(rig.path("a.txt")).unwrap();
+    rig.run().await.unwrap();
+    assert!(rig.cat.problems(rig.conn_id()).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn track_opened_refuses_an_ordinary_connection_and_refreshes_a_deleted_row() {
     let fake = FakeShareCraft::start().await;
     library_of_three(&fake).await;

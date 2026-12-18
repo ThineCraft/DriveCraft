@@ -41,6 +41,8 @@ struct Shared {
     pending_open: std::sync::Mutex<drivecraft::openflow::Pending>,
     /// One open at a time, and a flood of links held back.
     opens: std::sync::Mutex<drivecraft::openflow::Throttle>,
+    /// Servers the person declined to sign in to during this run: not asked again.
+    declined: std::sync::Mutex<drivecraft::openflow::Declined>,
 }
 
 const DETAILS_ARG: &str = "--details";
@@ -96,6 +98,8 @@ struct ConnView {
     service: &'static str,
     /// A read-only ShareCraft library: changes here are kept and never sent.
     read_only: bool,
+    /// Only keeps files opened from ShareCraft links: no mode of its own.
+    opened_only: bool,
     folder: String,
     folder_exists: bool,
     library_url: String,
@@ -194,6 +198,7 @@ fn conn_view(
         mode: c.mode.as_str().to_string(),
         service: c.service.as_str(),
         read_only: c.read_only,
+        opened_only: c.opened_only,
         folder: c.local_path.display().to_string(),
         folder_exists: c.local_path.exists(),
         library_url: c.web_url.clone(),
@@ -760,6 +765,8 @@ fn open_pressed(app: &AppHandle, arg: String) {
                 open_log("dropped a drivecraft: link: another one is being opened or it was just opened");
                 return;
             }
+            let what = link.display_name().unwrap_or("a file").to_string();
+            tell(app, "Open from ShareCraft", &format!("Opening {what} from {}\u{2026}", drivecraft::openlink::origin_of(&link.server)), false);
             let app = app.clone();
             tauri::async_runtime::spawn(open_run(app, arg, link, false));
         }
@@ -806,6 +813,10 @@ async fn open_run(app: AppHandle, arg: String, link: drivecraft::openlink::OpenL
             let _ = app.emit("opened-changed", ());
         }
         Ok(Err(server)) if !after_sign_in => {
+            if app.state::<Shared>().declined.lock().unwrap().knows(&drivecraft::openlink::origin_of(&server)) {
+                open_log(&format!("dropped a drivecraft: link for {}: sign-in was declined earlier", drivecraft::openlink::origin_of(&server)));
+                return;
+            }
             // The first waiting link stays; a later one is dropped, not queued over it.
             let kept = app.state::<Shared>().pending_open.lock().unwrap().offer(arg, open_token());
             if kept {
@@ -875,7 +886,12 @@ async fn open_link_sign_in(app: AppHandle, token: String) -> Result<(), String> 
 /// The person said no to the question that carried `token`.
 #[tauri::command]
 fn open_link_declined(app: AppHandle, token: String) {
-    let _ = app.state::<Shared>().pending_open.lock().unwrap().take(&token);
+    let arg = app.state::<Shared>().pending_open.lock().unwrap().take(&token);
+    if let Some(link) = arg.and_then(|a| drivecraft::openlink::parse(&a).ok()) {
+        let origin = drivecraft::openlink::origin_of(&link.server);
+        open_log(&format!("sign-in to {origin} declined; not asking again until DriveCraft is restarted"));
+        app.state::<Shared>().declined.lock().unwrap().remember(&origin);
+    }
 }
 /// `host · library · folder` for a file below `<opened files>\<host>\<site>\<library>`.
 fn opened_place(library_dir: &std::path::Path, file: &std::path::Path) -> String {
@@ -1244,6 +1260,9 @@ async fn connect(
                     done.connection.name
                 ));
             }
+            if let (Ok(log), Some(old)) = (RunLog::open(&home.dir), &done.old_opened_folder) {
+                log.line(&format!("files opened from links stay in {} and are no longer kept in step", old.display()));
+            }
             return Ok(done.connection.name);
         }
         let done = home::connect_library(
@@ -1267,6 +1286,7 @@ async fn set_mode(name: String, mode: String) -> Result<(), String> {
     local(move || async move {
         let cat = Home::locate()?.catalog()?;
         let c = cat.connection(&name)?.ok_or_else(|| anyhow!("no connection named '{name}'"))?;
+        home::refuse_mode_change(&c)?;
         let mode = Mode::parse(&mode).ok_or_else(|| anyhow!("unknown mode"))?;
         if c.mode == Mode::Ingest || mode == Mode::Ingest {
             if c.service == Service::ShareCraft {
@@ -1286,8 +1306,10 @@ async fn disconnect(app: AppHandle, name: String) -> Result<(), String> {
     let _turn = shared.gate.lock().await;
     shared.links.lock().unwrap().clear();
     let done = local(move || async move {
-        let cat = Home::locate()?.catalog()?;
+        let home = Home::locate()?;
+        let cat = home.catalog()?;
         let c = cat.connection(&name)?.ok_or_else(|| anyhow!("no connection named '{name}'"))?;
+        let _guard = home::guard_disconnect(&home, &cat, &c).await?;
         // The folder goes back to being an ordinary one in File Explorer.
         drivecraft::explorer::turn_off(&c)?;
         cat.remove_connection(c.id)?;
@@ -1991,6 +2013,7 @@ fn main() {
             details_for: Default::default(),
             pending_open: Default::default(),
             opens: Default::default(),
+            declined: Default::default(),
         })
         .invoke_handler(tauri::generate_handler![
             get_state,

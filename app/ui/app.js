@@ -469,7 +469,9 @@ function renderList() {
         el("span", { class: `dot ${dotClass(c)}`, "aria-hidden": "true" }),
         el("span", { class: "title", text: c.name }),
         // In a long list the mode is a letter, so the name gets the room.
-        el("span", { class: `badge ${c.mode}`, text: many ? c.mode[0].toUpperCase() : c.mode })
+        c.opened_only
+          ? el("span", { class: "badge", text: many ? "O" : "Opened files", title: "Files opened from ShareCraft links" })
+          : el("span", { class: `badge ${c.mode}`, text: many ? c.mode[0].toUpperCase() : c.mode })
       );
     })
   );
@@ -531,22 +533,27 @@ function renderDetail() {
     `${co.total.toLocaleString()} ${co.total === 1 ? "file is" : "files are"} checked out` +
     (co.mine ? ` \u00b7 ${co.mine === co.total ? (co.total === 1 ? "by you" : "all by you") : `${co.mine.toLocaleString()} by you`}` : "");
 
-  const fixed = c.mode === "ingest";
+  const ingest = c.mode === "ingest";
+  // A library that only keeps opened files has no mode to choose.
+  const fixed = ingest || !!c.opened_only;
   $("mode-seg").hidden = fixed;
   $("mode-fixed").hidden = !fixed;
+  $("mode-fixed").textContent = c.opened_only ? "Opened files" : "Ingest";
   for (const b of $("mode-seg").children) {
     b.setAttribute("aria-checked", String(b.dataset.mode === c.mode));
     b.disabled = busy;
     // A read-only library cannot be switched to two-way.
     if (b.dataset.mode === "sync") b.hidden = readOnlyShare(c);
   }
-  $("mode-help").textContent = mode.help;
+  $("mode-help").textContent = c.opened_only
+    ? "Only the files you opened from ShareCraft links are kept here. Connect the library to keep all of it in step."
+    : mode.help;
   $("explorer-box").hidden = fixed || !state.is_windows;
   $("explorer-on").checked = !!c.explorer;
   $("explorer-on").disabled = busy || explorerBusy;
   $("explorer-more").hidden = !c.explorer;
   if (document.activeElement !== $("explorer-name")) $("explorer-name").value = c.explorer ? c.explorer.name : c.name;
-  $("update-wrap").hidden = !fixed;
+  $("update-wrap").hidden = !ingest;
 
   const scanned = c.first_scan !== "not started";
   const [size, unit] = humanBytes(c.remote_bytes);

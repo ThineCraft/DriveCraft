@@ -628,6 +628,9 @@ async fn run(cli: Cli) -> Result<bool> {
                 println!("Connected '{}' [{}]", conn.name, conn.mode.as_str());
                 println!("  library: {}/{}  ({})", lib.site, lib.name, server.as_str().trim_end_matches('/'));
                 println!("  folder:  {}", conn.local_path.display());
+                if let Some(old) = &done.old_opened_folder {
+                    println!("  Files you opened from ShareCraft links are still in {} and are no longer kept in step.", old.display());
+                }
                 if lib.read_only {
                     println!("  This library is read-only: changes made here are kept and never sent.");
                 }
@@ -966,6 +969,7 @@ async fn run(cli: Cli) -> Result<bool> {
             let cat = home.catalog()?;
             let c = cat.connection(&name)?.ok_or_else(|| anyhow!("no connection named '{name}'"))?;
             let mode: Mode = mode.into();
+            home::refuse_mode_change(&c)?;
             if c.mode == Mode::Ingest || mode == Mode::Ingest {
                 bail!("an ingest connection cannot be converted; disconnect and connect again");
             }
@@ -978,6 +982,7 @@ async fn run(cli: Cli) -> Result<bool> {
         Cmd::Disconnect { name } => {
             let cat = home.catalog()?;
             let c = cat.connection(&name)?.ok_or_else(|| anyhow!("no connection named '{name}'"))?;
+            let _guard = home::guard_disconnect(&home, &cat, &c).await?;
             if c.service == Service::ShareCraft {
                 // Never shown in File Explorer by a Microsoft-only feature; tidy up if it was.
                 let _ = drivecraft::explorer::turn_off(&c);
