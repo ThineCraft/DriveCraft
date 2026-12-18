@@ -537,3 +537,20 @@ async fn open_link_waits_for_a_running_sync() {
     assert!(err.contains("try opening the file again in a moment") || err.contains("in a moment"), "{err}");
     assert!(pc.catalog().connections().unwrap().is_empty());
 }
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_waits_for_a_running_sync() {
+    let fake = FakeShareCraft::start().await;
+    let pc = Pc::signed_in_to(&fake);
+    let held = std::fs::File::create(pc.home.path().join("sync.lock")).unwrap();
+    held.try_lock().unwrap();
+    let server = fake.server.uri();
+    let folder = pc.folder("sync");
+    let args = ["connect", server.as_str(), "--library", "Main/Documents", "--folder", folder.to_str().unwrap()];
+    let (code, _, err) = pc.run(&args);
+    assert_eq!(code, 2);
+    assert!(err.contains("in a moment"), "{err}");
+    assert!(pc.catalog().connections().unwrap().is_empty());
+    drop(held);
+    let (code, out, err) = pc.run(&args);
+    assert_eq!(code, 0, "{out}\n{err}");
+}

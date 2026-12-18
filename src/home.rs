@@ -424,6 +424,9 @@ pub async fn connect_sharecraft(
     let libs = remote.libraries().await.map_err(|e| anyhow!("could not list the libraries on {server}: {e}"))?;
     let lib = pick_library(&libs, req.library, &server)?.clone();
 
+    // Held until the connection is recorded, so an open from a link cannot slip in between
+    // the check for unsent files and the removal of the opened-files connection.
+    let _lock = home.sync_lock().map_err(|_| anyhow!("DriveCraft is synchronizing right now. Try again in a moment."))?;
     let cat = home.catalog()?;
     let existing = cat.connections()?;
     // A library that only keeps files opened from links is not a connection of the library.
