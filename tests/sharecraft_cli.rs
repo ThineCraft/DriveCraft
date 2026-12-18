@@ -757,3 +757,74 @@ async fn tidy_skips_a_file_it_cannot_delete() {
     assert_eq!(kept.len(), 1, "the stuck file is still tracked");
     assert!(kept[0].rel_path.ends_with("a.txt"));
 }
+#[tokio::test(flavor = "multi_thread")]
+async fn logout_removes_key_on_server() {
+    let fake = FakeShareCraft::start().await;
+    fake.set_sync(false); // removing a key works while sync is off
+    let pc = Pc::signed_in_to(&fake);
+    let server = fake.server.uri();
+
+    let (code, out, err) = pc.run(&["logout", &server]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(fake.count_requests("DELETE /api/sync/v1/keys/current"), 1, "{:?}", fake.requests());
+    assert!(!out.contains("Computers page"), "{out}");
+    assert!(!out.contains(KEY) && !err.contains(KEY));
+    let store = pc.home.path().join("sharecraft-signins.bin");
+    assert!(drivecraft::sharecraft_auth::load(&store).unwrap().is_empty(), "forgotten here too");
+    // The server now refuses the key.
+    let r = drivecraft::sharecraft::ShareCraftRemote::new(fake.url(), KEY.to_string());
+    assert!(r.libraries().await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logout_offline_still_forgets() {
+    let pc = Pc { home: tempfile::tempdir().unwrap(), work: tempfile::tempdir().unwrap() };
+    let store = pc.home.path().join("sharecraft-signins.bin");
+    save(
+        &store,
+        &ShareCraftSignIn {
+            server: url::Url::parse("http://127.0.0.1:9/").unwrap(),
+            key: KEY.to_string(),
+            key_id: "key-1".into(),
+            person: Identity { user_id: "u1".into(), name: "Tester".into(), groups: None },
+        },
+    )
+    .unwrap();
+    let (code, out, err) = pc.run(&["logout", "http://127.0.0.1:9"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("Computers page"), "{out}");
+    assert!(!out.contains(KEY) && !err.contains(KEY));
+    assert!(drivecraft::sharecraft_auth::load(&store).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logout_forgets_whatever_the_server_answers() {
+    // Already gone (401): success, no warning.
+    let fake = FakeShareCraft::start().await;
+    fake.revoke_key();
+    let pc = Pc::signed_in_to(&fake);
+    let (code, out, _) = pc.run(&["logout", &fake.server.uri()]);
+    assert_eq!(code, 0);
+    assert!(!out.contains("Computers page"), "{out}");
+    assert!(drivecraft::sharecraft_auth::load(&pc.home.path().join("sharecraft-signins.bin")).unwrap().is_empty());
+
+    // A server error: forgotten, with the warning, and no second try.
+    let fake = FakeShareCraft::start().await;
+    fake.fault("keys/current", 0, 5, 500, json!({"error": "boom"}));
+    let pc = Pc::signed_in_to(&fake);
+    let (code, out, err) = pc.run(&["logout", &fake.server.uri()]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("Computers page") && !out.contains(KEY) && !err.contains(KEY), "{out}");
+    assert_eq!(fake.count_requests("DELETE /api/sync/v1/keys/current"), 1);
+    assert!(drivecraft::sharecraft_auth::load(&pc.home.path().join("sharecraft-signins.bin")).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logout_of_everything_removes_keys_too() {
+    let fake = FakeShareCraft::start().await;
+    let pc = Pc::signed_in_to(&fake);
+    let (code, out, err) = pc.run(&["logout"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(fake.count_requests("DELETE /api/sync/v1/keys/current"), 1, "{:?}", fake.requests());
+    assert!(!pc.home.path().join("sharecraft-signins.bin").exists());
+}

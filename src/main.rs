@@ -546,15 +546,22 @@ async fn run(cli: Cli) -> Result<bool> {
         }
         Cmd::Logout { address: Some(typed) } => {
             let server = sharecraft_server(&typed)?;
-            drivecraft::sharecraft_auth::forget(&home.sharecraft_store(), &server)?;
-            println!("Signed out of {server} on this machine. Remove this computer from your ShareCraft Computers page to end its access there too.");
+            match drivecraft::sharecraft_auth::sign_out(&home.sharecraft_store(), &server).await? {
+                drivecraft::sharecraft_auth::KeyRemoval::Removed => println!("Signed out of {server}; this computer's key was removed there too."),
+                drivecraft::sharecraft_auth::KeyRemoval::Kept(why) => println!(
+                    "Signed out of {server} on this machine, but ShareCraft could not be told ({why}). This computer may still be listed in ShareCraft's Computers page; remove it there."
+                ),
+            }
         }
         Cmd::Logout { address: None } => {
             if let Ok(auth) = home.authenticator() {
                 auth.logout()?;
             }
-            drivecraft::sharecraft_auth::forget_all(&home.sharecraft_store())?;
+            let kept = drivecraft::sharecraft_auth::sign_out_all(&home.sharecraft_store()).await?;
             println!("Signed out on this machine.");
+            for (server, why) in kept {
+                println!("{server}: ShareCraft could not be told ({why}). This computer may still be listed in ShareCraft's Computers page; remove it there.");
+            }
         }
         Cmd::Whoami => {
             let mut any = false;

@@ -284,11 +284,14 @@ async function signOutShareCraft(s) {
   closePops();
   const ok = await confirmBox(
     `Sign out of ${serverHost(s.server)}?`,
-    "Libraries from this server stop synchronizing until you sign in again. The files here and in the libraries are left exactly as they are. To end this computer's access on the server too, remove it from your Computers page in ShareCraft.",
+    "Libraries from this server stop synchronizing until you sign in again. The files here and in the libraries are left exactly as they are. This computer's key is removed in ShareCraft too.",
     "Sign out"
   );
   if (!ok) return;
-  try { await invoke("sharecraft_sign_out", { server: s.server }); } catch (e) { toast(e); }
+  try {
+    const warning = await invoke("sharecraft_sign_out", { server: s.server });
+    if (warning) toast(warning);
+  } catch (e) { toast(e); }
   await refresh();
 }
 

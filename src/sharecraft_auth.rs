@@ -270,8 +270,49 @@ pub fn load(store: &Path) -> Result<Vec<ShareCraftSignIn>> {
         .collect()
 }
 
-/// Forgets this computer's key for one server. The server is not told: a device can
-/// only be removed there from the person's Computers page.
+/// What signing out of a server did there.
+#[derive(Debug, PartialEq)]
+pub enum KeyRemoval {
+    /// The server no longer accepts the key (removed now, or already gone).
+    Removed,
+    /// The server could not be told; the computer may still be listed in ShareCraft's Computers page.
+    Kept(String),
+}
+
+async fn remove_on_server(s: &ShareCraftSignIn) -> KeyRemoval {
+    match crate::sharecraft::ShareCraftRemote::new(s.server.clone(), s.key.clone()).remove_own_key().await {
+        Ok(()) => KeyRemoval::Removed,
+        Err(e) => KeyRemoval::Kept(format!("{e:#}")),
+    }
+}
+
+/// Signs out of one server: asks the server to remove this computer's key (one try, 5 s),
+/// then forgets the key here whatever the answer. The key is never part of the result.
+pub async fn sign_out(store: &Path, server: &url::Url) -> Result<KeyRemoval> {
+    let found = load(store).ok().and_then(|all| all.into_iter().find(|s| same(s.server.as_str(), server)));
+    let outcome = match found {
+        None => KeyRemoval::Removed,
+        Some(s) => remove_on_server(&s).await,
+    };
+    forget(store, server)?;
+    Ok(outcome)
+}
+
+/// Signs out of every server the same way, then deletes the file. Returns the servers
+/// that could not be told, with why.
+pub async fn sign_out_all(store: &Path) -> Result<Vec<(url::Url, String)>> {
+    let mut kept = vec![];
+    for s in load(store).unwrap_or_default() {
+        if let KeyRemoval::Kept(why) = remove_on_server(&s).await {
+            kept.push((s.server.clone(), why));
+        }
+    }
+    forget_all(store)?;
+    Ok(kept)
+}
+
+/// Forgets this computer's key for one server here only. The server is not told; use
+/// [`sign_out`] for that.
 pub fn forget(store: &Path, server: &url::Url) -> Result<()> {
     let mut all = read_all(store)?;
     let before = all.len();

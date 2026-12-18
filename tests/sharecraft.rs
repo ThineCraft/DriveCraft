@@ -955,3 +955,36 @@ async fn track_opened_refuses_an_ordinary_connection_and_refreshes_a_deleted_row
     assert!(rig.cat.remote_get(cid, &b.id).unwrap().is_some_and(|r| !r.deleted));
     assert_eq!(rig.cat.opened_files(cid).unwrap()[0].opened_at, 2_000);
 }
+#[tokio::test]
+async fn zero_byte_local_file_is_uploaded() {
+    let fake = FakeShareCraft::start().await;
+    fake.put("a.txt", b"alpha");
+    let rig = Rig::sharecraft(&fake);
+    rig.run().await.unwrap();
+
+    rig.write("empty.txt", "");
+    let r = rig.run().await.unwrap();
+    assert_eq!((r.uploaded, r.failed), (1, 0), "{:?}", r.warnings);
+    assert_eq!(fake.read("empty.txt").unwrap(), b"");
+    assert_eq!(fake.upload_starts().last().unwrap()["size"], 0);
+
+    // And it stays quiet afterwards.
+    let r = rig.run().await.unwrap();
+    assert_eq!((r.uploaded, r.downloaded, r.failed), (0, 0, 0), "{:?}", r.warnings);
+}
+
+#[tokio::test]
+async fn remove_own_key_is_one_try_and_never_shows_the_key() {
+    let fake = FakeShareCraft::start().await;
+    let r = remote(&fake);
+    r.remove_own_key().await.unwrap();
+    assert_eq!(fake.count_requests("DELETE /api/sync/v1/keys/current"), 1);
+    // The key is gone now; 401 counts as already gone.
+    r.remove_own_key().await.unwrap();
+
+    let fresh = FakeShareCraft::start().await;
+    fresh.fault("keys/current", 0, 5, 500, json!({"error": "boom"}));
+    let e = remote(&fresh).remove_own_key().await.unwrap_err();
+    assert_eq!(fresh.count_requests("keys/current"), 1, "one try only");
+    assert!(!format!("{e:#}").contains(KEY), "{e:#}");
+}

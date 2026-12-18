@@ -132,6 +132,8 @@ fn set_mtime(path: &Path, mtime_ns: i64) -> std::io::Result<()> {
 fn same_content(local: &LocalRow, remote: &RemoteItem) -> bool {
     match (&local.hash, &remote.hash) {
         (Some(a), Some(b)) => a == b,
+        // An empty file has no checksum and no revision on ShareCraft: two empty files are the same.
+        _ if local.size == 0 && remote.size == 0 && remote.hash.is_none() && remote.ctag.is_none() => true,
         _ => local.ctag.is_some() && local.ctag == remote.ctag,
     }
 }

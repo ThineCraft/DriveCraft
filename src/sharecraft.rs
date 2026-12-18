@@ -383,6 +383,27 @@ impl ShareCraftRemote {
         Ok(())
     }
 
+    /// Signing out: ask the server to remove this computer's own key. One try, five seconds,
+    /// no pacing and no retries; the key works while desktop sync is off. A 401 means the
+    /// key is already gone, which is what was wanted. Nothing here ever shows the key.
+    pub async fn remove_own_key(&self) -> anyhow::Result<()> {
+        let url = self.url(&["api", "sync", "v1", "keys", "current"]);
+        let sent = self
+            .http
+            .delete(url)
+            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .bearer_auth(&self.key)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+        match sent {
+            Ok(r) if r.status().is_success() || r.status().as_u16() == 401 => Ok(()),
+            Ok(r) => anyhow::bail!("the server answered {} when asked to remove this computer's key", r.status().as_u16()),
+            Err(e) if e.is_timeout() => anyhow::bail!("the server did not answer in time"),
+            Err(e) => anyhow::bail!("the server could not be reached ({})", e.without_url()),
+        }
+    }
+
     // ---- uploads -------------------------------------------------------------
 
     async fn upload_received(&self, session: &str) -> RemoteResult<u64> {
@@ -592,9 +613,6 @@ impl Remote for ShareCraftRemote {
                 .map_err(RemoteError::other)?
                 .map_err(RemoteError::other)?
         };
-        if size == 0 {
-            return Err(RemoteError::Other("ShareCraft cannot take an empty file from DriveCraft".into()));
-        }
         let mut body = json!({"size": size, "sha256": sha});
         if let Some(m) = mtime_ns.and_then(format_time) {
             body["modified"] = Value::String(m);

@@ -267,7 +267,8 @@ fn handle(st: &mut St, req: &Request) -> ResponseTemplate {
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let is_write = matches!(req.method.as_str(), "POST" | "PATCH" | "DELETE")
         && !path.ends_with("/permissions")
-        && !path.contains("/runs/");
+        && !path.contains("/runs/")
+        && !path.ends_with("/keys/current");
 
     if !matches!(path.as_str(), "/api/sync/v1/server" | "/api/sync/v1/keys" | "/connect-device") {
         let ok = !st.revoked && header(req, "authorization").as_deref() == Some(&format!("Bearer {KEY}"));
@@ -339,6 +340,12 @@ fn handle(st: &mut St, req: &Request) -> ResponseTemplate {
                 return err(400, "invalid_code");
             }
             jr(200, json!({"key": KEY, "id": "key-1"}))
+        }
+        // A computer signing out removes its own key: after this every call with it is 401,
+        // and so is a second call. Works while sync is off.
+        ("DELETE", ["api", "sync", "v1", "keys", "current"]) => {
+            st.revoked = true;
+            ResponseTemplate::new(204)
         }
         ("GET", ["api", "sync", "v1", "me"]) => {
             jr(200, json!({"id": "u1", "name": "Tester", "email": "t@example.com", "groups": [{"id": "g1", "name": "Team"}]}))
@@ -483,9 +490,6 @@ fn handle(st: &mut St, req: &Request) -> ResponseTemplate {
         ("POST", ["api", "uploads"]) => {
             st.upload_starts.push(body.clone());
             let size = body["size"].as_u64().unwrap_or(0) as usize;
-            if size == 0 {
-                return err(400, "bad_request");
-            }
             let doc = body["doc"].as_str().map(String::from);
             if let Some(d) = &doc {
                 let Some(n) = st.open(d) else { return err(404, "not_found") };

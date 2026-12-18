@@ -957,14 +957,20 @@ async fn sharecraft_libraries(server: String) -> Result<Vec<drivecraft::sharecra
     .await
 }
 
-/// Forget this computer's key for one ShareCraft server. The server's Computers page
-/// is where the key itself is ended.
+/// Sign out of one ShareCraft server: ask it to remove this computer's key (one try, 5 s),
+/// then forget the key here whatever it answers. Gives back a warning when the server could
+/// not be told, so the person knows the Computers page may still list this computer.
 #[tauri::command]
-async fn sharecraft_sign_out(server: String) -> Result<(), String> {
+async fn sharecraft_sign_out(server: String) -> Result<Option<String>, String> {
     local(move || async move {
         let home = Home::locate()?;
         let server = home.resolve_sharecraft(&server)?;
-        drivecraft::sharecraft_auth::forget(&home.sharecraft_store(), &server)
+        Ok(match drivecraft::sharecraft_auth::sign_out(&home.sharecraft_store(), &server).await? {
+            drivecraft::sharecraft_auth::KeyRemoval::Removed => None,
+            drivecraft::sharecraft_auth::KeyRemoval::Kept(why) => Some(format!(
+                "Signed out here, but ShareCraft could not be told ({why}). This computer may still be listed in ShareCraft's Computers page."
+            )),
+        })
     })
     .await
 }
