@@ -566,6 +566,15 @@ fn opened_at_days_ago(pc: &Pc, days: i64) {
     db.execute("UPDATE opened_files SET opened_at = ?", [then]).unwrap();
 }
 
+/// Makes a synchronized file look last changed `days` ago, as the catalog also records it.
+fn file_changed_days_ago(pc: &Pc, path: &Path, days: i64) {
+    let t = std::time::SystemTime::now() - std::time::Duration::from_secs((days * DAY) as u64);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
+    let ns = std::fs::metadata(path).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as i64;
+    let db = rusqlite::Connection::open(pc.home.path().join("catalog.db")).unwrap();
+    db.execute("UPDATE local_items SET mtime_ns = ? WHERE kind = 'file'", [ns]).unwrap();
+}
+
 fn open_one(fake: &FakeShareCraft, pc: &Pc, path: &str, content: &[u8]) -> PathBuf {
     let id = fake.put(path, content);
     let name = path.rsplit('/').next().unwrap();
@@ -580,6 +589,7 @@ async fn tidy_removes_after_30_days() {
     let pc = Pc::signed_in_to(&fake);
     let path = open_one(&fake, &pc, "docs/deep/q.txt", b"quarterly");
     opened_at_days_ago(&pc, 31);
+    file_changed_days_ago(&pc, &path, 31);
 
     let (code, out, err) = pc.run(&["sync", "--no-seed"]);
     assert_eq!(code, 0, "{out}\n{err}");
@@ -597,6 +607,7 @@ async fn tidy_keeps_recent() {
     let pc = Pc::signed_in_to(&fake);
     let path = open_one(&fake, &pc, "q.txt", b"quarterly");
     opened_at_days_ago(&pc, 29);
+    file_changed_days_ago(&pc, &path, 29);
     let (code, out, err) = pc.run(&["sync", "--no-seed"]);
     assert_eq!(code, 0, "{out}\n{err}");
     assert!(path.is_file());
@@ -701,4 +712,48 @@ async fn open_link_waits_for_the_sync_to_finish() {
     drop(held);
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn tidy_keeps_resaved() {
+    let fake = FakeShareCraft::start().await;
+    let pc = Pc::signed_in_to(&fake);
+    let path = open_one(&fake, &pc, "q.txt", b"quarterly");
+    // Opened a long time ago, but saved (and sent) two days ago: still in use.
+    std::fs::write(&path, "saved again, longer than before").unwrap();
+    let (code, out, err) = pc.run(&["sync", "--no-seed"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    file_changed_days_ago(&pc, &path, 2);
+    opened_at_days_ago(&pc, 31);
+    let (code, out, err) = pc.run(&["sync", "--no-seed"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(path.is_file(), "recently saved files stay");
+    let conn = &pc.catalog().connections().unwrap()[0];
+    let kept = pc.catalog().opened_files(conn.id).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert!(!kept[0].unsent, "{kept:?}");
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn tidy_skips_a_file_it_cannot_delete() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fake = FakeShareCraft::start().await;
+    let pc = Pc::signed_in_to(&fake);
+    let stuck = open_one(&fake, &pc, "a.txt", b"stuck");
+    let other = open_one(&fake, &pc, "b.txt", b"other");
+    opened_at_days_ago(&pc, 31);
+    file_changed_days_ago(&pc, &stuck, 31);
+    file_changed_days_ago(&pc, &other, 31);
+    // An app has the file open and lets nobody delete it.
+    let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&stuck).unwrap();
+    // The sync itself reports the file it cannot read (exit 1); tidying still goes on.
+    let (code, out, err) = pc.run(&["sync", "--no-seed"]);
+    assert!(code <= 1, "{out}\n{err}");
+    assert!(err.contains("could not tidy") || out.contains("a.txt"), "{out}\n{err}");
+    assert!(stuck.exists(), "the file in use stays");
+    assert!(!other.exists(), "the others are still tidied");
+    let conn = &pc.catalog().connections().unwrap()[0];
+    let kept = pc.catalog().opened_files(conn.id).unwrap();
+    assert_eq!(kept.len(), 1, "the stuck file is still tracked");
+    assert!(kept[0].rel_path.ends_with("a.txt"));
 }

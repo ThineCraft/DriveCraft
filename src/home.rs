@@ -10,6 +10,18 @@ use crate::site::Service;
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
 
+/// Another synchronization holds the lock.
+#[derive(Debug)]
+pub struct LockBusy;
+
+impl std::fmt::Display for LockBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "another DriveCraft synchronization is already running on this machine")
+    }
+}
+
+impl std::error::Error for LockBusy {}
+
 pub struct Home {
     pub dir: PathBuf,
 }
@@ -136,10 +148,11 @@ impl Home {
     /// machine. It is released when the returned file is dropped.
     pub fn sync_lock(&self) -> Result<std::fs::File> {
         let lock = std::fs::File::create(self.dir.join("sync.lock"))?;
-        if lock.try_lock().is_err() {
-            bail!("another DriveCraft synchronization is already running on this machine");
+        match lock.try_lock() {
+            Ok(()) => Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => Err(LockBusy.into()),
+            Err(std::fs::TryLockError::Error(e)) => Err(anyhow::Error::new(e).context("could not take the synchronization lock")),
         }
-        Ok(lock)
     }
 
     /// Like `sync_lock`, but waits for a running synchronization to finish: tries every 250 ms
@@ -150,11 +163,13 @@ impl Home {
         loop {
             match self.sync_lock() {
                 Ok(l) => return Ok(l),
-                Err(e) => {
+                // Only a lock that is held is waited for; any other failure is reported at once.
+                Err(e) if e.downcast_ref::<LockBusy>().is_some() => {
                     if started.elapsed().as_millis() as u64 >= wait_ms {
                         return Err(e);
                     }
                 }
+                Err(e) => return Err(e),
             }
             tokio::time::sleep(std::time::Duration::from_millis(250.min(wait_ms.max(1)))).await;
         }

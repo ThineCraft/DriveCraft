@@ -1382,6 +1382,20 @@ async fn run_sync(app: AppHandle, name: String, opts: Options) -> Finished {
         for line in &details {
             log.line(line);
         }
+        if !dry_run {
+            // Opened files nobody has touched for 30 days are tidied away, under the lock held here.
+            match drivecraft::opener::tidy(&home, drivecraft::problems::unix_now()) {
+                Ok((gone, warnings)) => {
+                    for p in gone {
+                        log.line(&format!("tidied away opened file {}", p.display()));
+                    }
+                    for w in warnings {
+                        log.line(&w);
+                    }
+                }
+                Err(e) => log.line(&format!("warning: could not tidy opened files: {e:#}")),
+            }
+        }
         Ok((report, throttled, details))
         };
         let outcome = work.await;

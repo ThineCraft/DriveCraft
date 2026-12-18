@@ -304,32 +304,54 @@ pub fn list_opened(home: &Home) -> anyhow::Result<Vec<OpenedListing>> {
     Ok(out)
 }
 
-/// A path for comparing: canonical when it exists, else made absolute; lower case on Windows.
+/// A path for comparing: canonical, even when the file is gone (the nearest folder that
+/// exists is canonicalized and the rest appended); lower case on Windows.
 fn comparable(p: &Path) -> String {
-    let c = std::fs::canonicalize(p).or_else(|_| std::path::absolute(p)).unwrap_or_else(|_| p.to_path_buf());
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut tail = Vec::new();
+    let mut base = abs.as_path();
+    let canon = loop {
+        if let Ok(c) = std::fs::canonicalize(base) {
+            break c;
+        }
+        match (base.parent(), base.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_os_string());
+                base = parent;
+            }
+            _ => break abs.clone(),
+        }
+    };
+    let mut c = canon;
+    for name in tail.into_iter().rev() {
+        c.push(name);
+    }
     let s = c.to_string_lossy().to_string();
     if cfg!(windows) { s.to_lowercase() } else { s }
 }
 
-/// Deletes the local file of an opened file whose row was just forgotten, and the folders
-/// it leaves empty inside the opened-files root. The root itself and anything outside it stay.
-fn delete_local(home: &Home, folder: &Path, path: &Path) -> anyhow::Result<bool> {
+/// Whether `p` is somewhere below the opened-files root (never the root itself).
+fn inside_root(home: &Home, p: &Path) -> bool {
     let root = comparable(&home.opened_root());
-    let inside = |p: &Path| {
-        let c = comparable(p);
-        c.len() > root.len() && c.starts_with(&root) && matches!(c.as_bytes()[root.len()], b'\\' | b'/')
-    };
-    if !inside(folder) || !inside(path) || path.as_os_str().is_empty() {
-        return Ok(false);
+    let c = comparable(p);
+    c.len() > root.len() && c.starts_with(&root) && matches!(c.as_bytes()[root.len()], b'\\' | b'/')
+}
+
+/// Deletes an opened file's local copy, then the folders it leaves empty inside the
+/// opened-files root. The root itself and anything outside it stay. A file that is already
+/// gone is fine (`Ok(false)`); any other failure is an error and nothing else is touched.
+fn delete_local(home: &Home, folder: &Path, path: &Path) -> anyhow::Result<bool> {
+    if !inside_root(home, folder) || !inside_root(home, path) || path.as_os_str().is_empty() {
+        anyhow::bail!("{} is not inside the opened files folder, so it is left alone", path.display());
     }
     let removed = match std::fs::remove_file(path) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(anyhow::Error::new(e).context(format!("could not delete {}", path.display()))),
     };
     let mut dir = path.parent();
     while let Some(d) = dir {
-        if !inside(d) || std::fs::remove_dir(d).is_err() {
+        if !inside_root(home, d) || std::fs::remove_dir(d).is_err() {
             break;
         }
         dir = d.parent();
@@ -337,44 +359,60 @@ fn delete_local(home: &Home, folder: &Path, path: &Path) -> anyhow::Result<bool>
     Ok(removed)
 }
 
-/// Removes opened files not opened for 30 days that hold nothing unsent. Only the copy on this
-/// computer goes; the library is never touched. The caller holds the sync lock.
-pub fn tidy(home: &Home, now: i64) -> anyhow::Result<Vec<PathBuf>> {
+/// Removes opened files that nobody has touched for 30 days: not opened, saved or changed
+/// since (the later of the open and the file's own last change counts) and holding nothing
+/// unsent. Only the copy on this computer goes, and the file is deleted before the library's
+/// row is forgotten. A file that cannot be deleted (an app has it open) is skipped with a
+/// warning; its row stays. The caller holds the sync lock. Returns the paths removed and
+/// the warnings.
+pub fn tidy(home: &Home, now: i64) -> anyhow::Result<(Vec<PathBuf>, Vec<String>)> {
     let cat = home.catalog()?;
-    let mut removed = Vec::new();
+    let (mut removed, mut warnings) = (Vec::new(), Vec::new());
+    let stale = |f: &crate::catalog::OpenedFile| !f.unsent && now - f.opened_at.max(f.mtime.unwrap_or(0)) > TIDY_AFTER_SECS;
     for conn in cat.connections()?.into_iter().filter(|c| c.opened_only) {
         for f in cat.opened_files(conn.id)? {
-            if now - f.opened_at <= TIDY_AFTER_SECS || f.unsent {
+            if !stale(&f) {
                 continue;
             }
-            // forget_opened re-checks for unsent changes and refuses; then the file stays.
-            if cat.forget_opened(conn.id, &f.item_id).is_err() {
-                continue;
-            }
-            if f.rel_path.is_empty() {
-                continue;
-            }
-            let path = rel_to_path(&conn.local_path, &f.rel_path);
-            if delete_local(home, &conn.local_path, &path)? {
-                removed.push(path);
+            // Judged again from the disk just before deleting.
+            let Some(f) = cat.opened_file(conn.id, &f.item_id)?.filter(|f| stale(f)) else { continue };
+            let path = if f.rel_path.is_empty() { PathBuf::new() } else { rel_to_path(&conn.local_path, &f.rel_path) };
+            let step = (|| -> anyhow::Result<bool> {
+                let gone = if path.as_os_str().is_empty() { false } else { delete_local(home, &conn.local_path, &path)? };
+                cat.forget_opened(conn.id, &f.item_id)?;
+                Ok(gone)
+            })();
+            match step {
+                Ok(true) => removed.push(path),
+                Ok(false) => {}
+                Err(e) => warnings.push(format!("warning: could not tidy {}: {e:#}", path.display())),
             }
         }
     }
-    Ok(removed)
+    Ok((removed, warnings))
 }
 
 /// Removes one opened file by its path: it must be a tracked opened file, with nothing
 /// unsent. Takes the sync lock (waiting for a running synchronization).
 pub async fn remove_opened(home: &Home, path: &Path) -> anyhow::Result<PathBuf> {
-    let _lock = home.sync_lock_waiting().await.map_err(|_| anyhow::anyhow!("DriveCraft is synchronizing right now. Try again in a moment."))?;
+    let _lock = home.sync_lock_waiting().await.map_err(|e| match e.downcast_ref::<home::LockBusy>() {
+        Some(_) => anyhow::anyhow!("DriveCraft is synchronizing right now. Try again in a moment."),
+        None => e,
+    })?;
     let want = comparable(path);
     let found = list_opened(home)?.into_iter().find(|f| !f.path.as_os_str().is_empty() && comparable(&f.path) == want);
     let Some(f) = found else {
         anyhow::bail!("{} is not a file kept from a ShareCraft link. See: drivecraft opened", path.display());
     };
     let cat = home.catalog()?;
-    cat.forget_opened(f.conn_id, &f.item_id)?;
+    // Nothing unsent, judged just now from the disk; the file goes first, then the row.
+    match cat.opened_file(f.conn_id, &f.item_id)? {
+        Some(now) if now.unsent => anyhow::bail!("this file has unsent changes on this computer, so it is still kept"),
+        Some(_) => {}
+        None => anyhow::bail!("{} is no longer kept", f.path.display()),
+    }
     let folder = cat.connection_by_id(f.conn_id)?.local_path;
     delete_local(home, &folder, &f.path)?;
+    cat.forget_opened(f.conn_id, &f.item_id)?;
     Ok(f.path)
 }

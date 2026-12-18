@@ -102,6 +102,8 @@ pub struct OpenedFile {
     pub opened_at: i64,
     /// Changed on this computer, or kept here after the library lost it, and not sent.
     pub unsent: bool,
+    /// When the file here was last changed (seconds), if it is on this computer.
+    pub mtime: Option<i64>,
 }
 
 pub struct Catalog {
@@ -857,7 +859,7 @@ impl Catalog {
     /// Where an opened file is on this computer and whether it holds changes the library
     /// has not been sent: changed since it was last synchronized, or kept here after the
     /// library lost it.
-    fn opened_state(&self, conn: &Connection, item_id: &str, stored: Option<String>) -> Result<(String, bool)> {
+    fn opened_state(&self, conn: &Connection, item_id: &str, stored: Option<String>) -> Result<(String, bool, Option<i64>)> {
         let local = self.local_get(conn.id, item_id)?;
         let live = self.remote_get(conn.id, item_id)?.filter(|r| !r.deleted);
         let live_path = live.map(|r| self.remote_path(conn.id, &r)).transpose()?.flatten();
@@ -872,7 +874,7 @@ impl Catalog {
             (None, Some(_)) => true,
             _ => false,
         };
-        Ok((rel_path, unsent))
+        Ok((rel_path, unsent, here.map(|s| s.mtime_ns.div_euclid(1_000_000_000))))
     }
 
     /// The files kept by an opened-only connection.
@@ -885,10 +887,22 @@ impl Catalog {
             st.query_map([conn_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         let mut out = Vec::new();
         for (item_id, opened_at, stored) in rows {
-            let (rel_path, unsent) = self.opened_state(&conn, &item_id, stored)?;
-            out.push(OpenedFile { item_id, rel_path, opened_at, unsent });
+            let (rel_path, unsent, mtime) = self.opened_state(&conn, &item_id, stored)?;
+            out.push(OpenedFile { item_id, rel_path, opened_at, unsent, mtime });
         }
         Ok(out)
+    }
+
+    /// One opened file, judged afresh from the disk and the catalog.
+    pub fn opened_file(&self, conn_id: i64, item_id: &str) -> Result<Option<OpenedFile>> {
+        let conn = self.connection_by_id(conn_id)?;
+        let row: Option<(i64, Option<String>)> = self
+            .db
+            .query_row("SELECT opened_at, rel_path FROM opened_files WHERE conn_id = ? AND item_id = ?", params![conn_id, item_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((opened_at, stored)) = row else { return Ok(None) };
+        let (rel_path, unsent, mtime) = self.opened_state(&conn, item_id, stored)?;
+        Ok(Some(OpenedFile { item_id: item_id.to_string(), rel_path, opened_at, unsent, mtime }))
     }
 
     /// Stop keeping one opened file, unless it holds changes not sent yet. Nothing on

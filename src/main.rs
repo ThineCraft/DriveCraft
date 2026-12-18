@@ -360,12 +360,16 @@ fn tidy_opened(home: &Home, dry_run: bool, quiet: bool) {
         return;
     }
     match drivecraft::opener::tidy(home, drivecraft::problems::unix_now()) {
-        Ok(gone) if !quiet => {
-            for p in gone {
-                println!("Tidied away opened file {}", p.display());
+        Ok((gone, warnings)) => {
+            for w in warnings {
+                eprintln!("{w}");
+            }
+            if !quiet {
+                for p in gone {
+                    println!("Tidied away opened file {}", p.display());
+                }
             }
         }
-        Ok(_) => {}
         Err(e) => eprintln!("Could not tidy opened files: {e:#}"),
     }
 }
