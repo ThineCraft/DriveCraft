@@ -21,8 +21,9 @@ pub struct OpenLink {
     pub server: url::Url,
     pub library: String,
     pub item: String,
-    /// The file's display name, as shown on the page. Text only: never a path.
-    pub name: Option<String>,
+    /// The file's display name, as shown on the page. Text only: the file kind and any
+    /// path must never come from it. Read it with `display_name`.
+    name: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,16 +36,39 @@ pub enum LinkError {
 impl fmt::Display for LinkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            LinkError::UnknownVerb(v) => write!(
-                f,
-                "This link asks DriveCraft to \"{v}\", which this version does not know how to do. Update DriveCraft and try again."
-            ),
+            LinkError::UnknownVerb(v) => {
+                let shown: String = v.chars().filter(|c| !c.is_control()).take(40).collect();
+                let what = if shown.is_empty() { "an empty request".to_string() } else { format!("\"{shown}\"") };
+                write!(
+                    f,
+                    "This link asks DriveCraft for {what}, which this version does not know how to do. Update DriveCraft and try again."
+                )
+            }
             LinkError::Bad(why) => write!(f, "{why}"),
         }
     }
 }
 
 impl std::error::Error for LinkError {}
+
+impl OpenLink {
+    /// The name to show on screen. Display only: never use it for a path or to decide a file kind.
+    pub fn display_name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+}
+
+fn clean_name(raw: &str) -> Option<String> {
+    let kept: String = raw
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(*c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}')
+        })
+        .collect();
+    let capped: String = kept.trim().chars().take(255).collect();
+    let capped = capped.trim();
+    if capped.is_empty() { None } else { Some(capped.to_string()) }
+}
 
 pub fn is_open_link(arg: &str) -> bool {
     arg.len() > SCHEME.len()
@@ -83,7 +107,9 @@ pub fn parse(arg: &str) -> Result<OpenLink, LinkError> {
     if arg.chars().count() > MAX_LEN {
         return Err(LinkError::Bad("The link is too long."));
     }
-    let rest = &arg[SCHEME.len() + 1..];
+    let body = arg.split('#').next().unwrap_or(arg);
+    let body = body.strip_suffix('/').unwrap_or(body);
+    let rest = &body[SCHEME.len() + 1..];
     let (verb, query) = match rest.split_once('?') {
         Some((v, q)) => (v, q),
         None => (rest, ""),
@@ -92,11 +118,18 @@ pub fn parse(arg: &str) -> Result<OpenLink, LinkError> {
     if verb != "open" {
         return Err(LinkError::UnknownVerb(verb));
     }
-    let get = |name: &str| {
-        url::form_urlencoded::parse(query.as_bytes())
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.into_owned())
-    };
+    let pairs: Vec<(String, String)> =
+        url::form_urlencoded::parse(query.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    for key in ["server", "library", "item", "name"] {
+        let same: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).filter(|k| k.eq_ignore_ascii_case(key)).collect();
+        if same.len() > 1 {
+            return Err(LinkError::Bad("The link repeats a setting, so it is not trusted."));
+        }
+        if same.len() == 1 && same[0] != key {
+            return Err(LinkError::Bad("The link has a setting name DriveCraft does not recognise."));
+        }
+    }
+    let get = |name: &str| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
     let server = origin_only(&get("server").ok_or(LinkError::Bad("The link does not say which server the file is on."))?)?;
     let id = |name: &'static str, missing: &'static str, bad: &'static str| -> Result<String, LinkError> {
         let v = get(name).ok_or(LinkError::Bad(missing))?;
@@ -104,7 +137,7 @@ pub fn parse(arg: &str) -> Result<OpenLink, LinkError> {
     };
     let library = id("library", "The link does not say which library the file is in.", "The link's library is not readable.")?;
     let item = id("item", "The link does not say which file to open.", "The link's file is not readable.")?;
-    let name = get("name").map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    let name = get("name").and_then(|n| clean_name(&n));
     Ok(OpenLink { server, library, item, name })
 }
 
@@ -124,10 +157,10 @@ mod tests {
         assert_eq!(l.server.as_str(), "https://share.example.com/");
         assert_eq!(l.library, "lib_1");
         assert_eq!(l.item, "It-em9");
-        assert_eq!(l.name.as_deref(), Some("Q3 report.xlsx"));
+        assert_eq!(l.display_name(), Some("Q3 report.xlsx"));
         assert!(is_open_link("DriveCraft:open?x=1") && !is_open_link("drivecraftx://") && !is_open_link("drivecraft"));
         let no_name = parse("drivecraft:open?server=http%3A%2F%2Flocalhost%3A8080&library=a&item=b").unwrap();
-        assert_eq!(no_name.name, None);
+        assert_eq!(no_name.display_name(), None);
         assert_eq!(no_name.server.port(), Some(8080));
     }
 
@@ -192,11 +225,78 @@ mod tests {
         assert!(bad(&over));
     }
 
+    const BASE: &str = "drivecraft:open?server=https%3A%2F%2Fs.example.com&library=a&item=b";
+
+    #[test]
+    fn duplicates_refused() {
+        assert!(bad(&format!("{BASE}&server=https%3A%2F%2Fother.example.com")));
+        assert!(bad("drivecraft:open?server=https%3A%2F%2Fa.example.com&SERVER=https%3A%2F%2Fb.example.com&library=a&item=b"));
+        assert!(bad(&format!("{BASE}&name=a&name=b")));
+        assert!(parse(&format!("{BASE}&other=1&other=2")).is_ok());
+    }
+
+    #[test]
+    fn mixed_case_key_refused() {
+        assert!(bad("drivecraft:open?Server=https%3A%2F%2Fs.example.com&library=a&item=b"));
+        assert!(bad("drivecraft:open?server=https%3A%2F%2Fs.example.com&library=a&ITEM=b"));
+        assert!(parse(&format!("{BASE}&Extra=1")).is_ok());
+    }
+
+    #[test]
+    fn name_bidi_and_controls_removed() {
+        let l = parse(&format!("{BASE}&name=%20a%00b%0D%0Ac%09d%E2%80%AEexe.%E2%81%A6x%E2%80%8F%E2%80%8E%E2%81%A9%20")).unwrap();
+        assert_eq!(l.display_name(), Some("abcdexe.x"));
+        assert_eq!(parse(&format!("{BASE}&name=%00%E2%80%AE%20")).unwrap().display_name(), None);
+    }
+
+    #[test]
+    fn name_capped_at_255() {
+        let l = parse(&format!("{BASE}&name={}", "é".repeat(300))).unwrap();
+        assert_eq!(l.display_name().unwrap().chars().count(), 255);
+    }
+
+    #[test]
+    fn fragment_ignored() {
+        let l = parse(&format!("{BASE}#server=https%3A%2F%2Fevil.example.com")).unwrap();
+        assert_eq!(l.server.as_str(), "https://s.example.com/");
+        assert!(parse(&format!("{BASE}&name=x#y")).unwrap().display_name() == Some("x"));
+    }
+
+    #[test]
+    fn trailing_slash_tolerated() {
+        assert!(parse(&format!("{BASE}/")).is_ok());
+        assert_eq!(parse(&format!("{BASE}&name=x/")).unwrap().display_name(), Some("x"));
+    }
+
+    #[test]
+    fn empty_verb() {
+        let e = parse("drivecraft:?server=https%3A%2F%2Fs.example.com&library=a&item=b").unwrap_err();
+        assert_eq!(e, LinkError::UnknownVerb(String::new()));
+        assert!(e.to_string().contains("an empty request") && e.to_string().contains("Update DriveCraft"));
+        let long = format!("drivecraft:j\u{7}{}?x=1", "z".repeat(60));
+        let m = parse(&long).unwrap_err().to_string();
+        assert!(m.contains(&format!("\"j{}\"", "z".repeat(39))) && !m.contains('\u{7}'), "{m}");
+    }
+
+    #[test]
+    fn other_forms_accepted() {
+        assert!(parse("drivecraft://open?server=https%3A%2F%2Fs.example.com&library=a&item=b").is_ok());
+        assert!(parse("DRIVECRAFT:OPEN?server=https%3A%2F%2Fs.example.com&library=a&item=b").is_ok());
+        let l = parse("drivecraft:open?server=http%3A%2F%2F%5B%3A%3A1%5D%3A8080&library=a&item=b").unwrap();
+        assert_eq!(l.server.as_str(), "http://[::1]:8080/");
+    }
+
+    #[test]
+    fn plus_in_id_refused() {
+        assert!(bad("drivecraft:open?server=https%3A%2F%2Fs.example.com&library=a%2Bb&item=b"));
+        assert!(bad("drivecraft:open?server=https%3A%2F%2Fs.example.com&library=a&item=b+c"));
+    }
+
     #[test]
     fn name_is_display_only() {
         let l = parse("drivecraft:open?server=https%3A%2F%2Fs.example.com&library=a&item=b&name=..%5C..%5Cevil.exe").unwrap();
         // Kept as text. The type exposes it only as `name`; the file's place on disk comes from ids.
-        assert_eq!(l.name.as_deref(), Some("..\\..\\evil.exe"));
+        assert_eq!(l.display_name(), Some("..\\..\\evil.exe"));
         assert!(plain_id(&l.library) && plain_id(&l.item));
     }
 }
