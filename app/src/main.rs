@@ -967,6 +967,9 @@ async fn sharecraft_sign_out(server: String) -> Result<Option<String>, String> {
         let server = home.resolve_sharecraft(&server)?;
         Ok(match drivecraft::sharecraft_auth::sign_out(&home.sharecraft_store(), &server).await? {
             drivecraft::sharecraft_auth::KeyRemoval::Removed => None,
+            drivecraft::sharecraft_auth::KeyRemoval::Cleared => Some(
+                "The saved ShareCraft sign-ins could not be read, so all ShareCraft sign-ins on this computer were cleared. This computer may still be listed in ShareCraft's Computers page.".to_string(),
+            ),
             drivecraft::sharecraft_auth::KeyRemoval::Kept(why) => Some(format!(
                 "Signed out here, but ShareCraft could not be told ({why}). This computer may still be listed in ShareCraft's Computers page."
             )),

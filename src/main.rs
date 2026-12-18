@@ -548,6 +548,9 @@ async fn run(cli: Cli) -> Result<bool> {
             let server = sharecraft_server(&typed)?;
             match drivecraft::sharecraft_auth::sign_out(&home.sharecraft_store(), &server).await? {
                 drivecraft::sharecraft_auth::KeyRemoval::Removed => println!("Signed out of {server}; this computer's key was removed there too."),
+                drivecraft::sharecraft_auth::KeyRemoval::Cleared => println!(
+                    "The saved ShareCraft sign-ins could not be read, so all ShareCraft sign-ins on this computer were cleared. ShareCraft was not told; this computer may still be listed in ShareCraft's Computers page."
+                ),
                 drivecraft::sharecraft_auth::KeyRemoval::Kept(why) => println!(
                     "Signed out of {server} on this machine, but ShareCraft could not be told ({why}). This computer may still be listed in ShareCraft's Computers page; remove it there."
                 ),
@@ -557,9 +560,12 @@ async fn run(cli: Cli) -> Result<bool> {
             if let Ok(auth) = home.authenticator() {
                 auth.logout()?;
             }
-            let kept = drivecraft::sharecraft_auth::sign_out_all(&home.sharecraft_store()).await?;
+            let res = drivecraft::sharecraft_auth::sign_out_all(&home.sharecraft_store()).await?;
             println!("Signed out on this machine.");
-            for (server, why) in kept {
+            if res.cleared_unreadable {
+                println!("The saved ShareCraft sign-ins could not be read, so all ShareCraft sign-ins on this computer were cleared. ShareCraft was not told; this computer may still be listed in ShareCraft's Computers page.");
+            }
+            for (server, why) in res.kept {
                 println!("{server}: ShareCraft could not be told ({why}). This computer may still be listed in ShareCraft's Computers page; remove it there.");
             }
         }

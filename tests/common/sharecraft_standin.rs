@@ -63,6 +63,7 @@ struct St {
     floor: u64,
     epoch: u64,
     revoked: bool,
+    key_delete_delay: Option<std::time::Duration>,
     revoke_on_content: bool,
     faults: Vec<Fault>,
     requests: Vec<String>,
@@ -345,7 +346,11 @@ fn handle(st: &mut St, req: &Request) -> ResponseTemplate {
         // and so is a second call. Works while sync is off.
         ("DELETE", ["api", "sync", "v1", "keys", "current"]) => {
             st.revoked = true;
-            ResponseTemplate::new(204)
+            let r = ResponseTemplate::new(204);
+            match st.key_delete_delay {
+                Some(d) => r.set_delay(d),
+                None => r,
+            }
         }
         ("GET", ["api", "sync", "v1", "me"]) => {
             jr(200, json!({"id": "u1", "name": "Tester", "email": "t@example.com", "groups": [{"id": "g1", "name": "Team"}]}))
@@ -680,6 +685,7 @@ impl FakeShareCraft {
             floor: 0,
             epoch: 1,
             revoked: false,
+            key_delete_delay: None,
             revoke_on_content: false,
             faults: vec![],
             requests: vec![],
@@ -851,6 +857,11 @@ impl FakeShareCraft {
     /// The device names the Allow page was asked about.
     pub fn devices(&self) -> Vec<String> {
         self.with(|st| st.devices.clone())
+    }
+
+    /// Answers DELETE keys/current only after this long.
+    pub fn delay_key_removal(&self, d: std::time::Duration) {
+        self.with(|st| st.key_delete_delay = Some(d))
     }
 
     pub fn revoke_key(&self) {

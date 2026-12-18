@@ -74,6 +74,16 @@ fn new_run_id() -> String {
     format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
 
+/// How long signing out waits for the server: 5 s. `DRIVECRAFT_KEY_REMOVE_TIMEOUT_MS`
+/// shortens it for tests.
+pub fn key_remove_timeout() -> Duration {
+    std::env::var("DRIVECRAFT_KEY_REMOVE_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(5))
+}
+
 fn client() -> reqwest::Client {
     crate::net::client_builder()
         .connect_timeout(Duration::from_secs(30))
@@ -393,7 +403,7 @@ impl ShareCraftRemote {
             .delete(url)
             .header(reqwest::header::USER_AGENT, USER_AGENT)
             .bearer_auth(&self.key)
-            .timeout(Duration::from_secs(5))
+            .timeout(key_remove_timeout())
             .send()
             .await;
         match sent {

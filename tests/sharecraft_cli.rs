@@ -828,3 +828,73 @@ async fn logout_of_everything_removes_keys_too() {
     assert_eq!(fake.count_requests("DELETE /api/sync/v1/keys/current"), 1, "{:?}", fake.requests());
     assert!(!pc.home.path().join("sharecraft-signins.bin").exists());
 }
+
+impl Pc {
+    fn run_env(&self, args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_drivecraft"))
+            .args(args)
+            .current_dir(self.work.path())
+            .env("DRIVECRAFT_HOME", self.home.path())
+            .envs(env.iter().copied())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    }
+}
+
+fn sign_in_for(server: url::Url) -> ShareCraftSignIn {
+    ShareCraftSignIn {
+        server,
+        key: KEY.to_string(),
+        key_id: "key-1".into(),
+        person: Identity { user_id: "u1".into(), name: "Tester".into(), groups: None },
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logout_slow_server_still_forgets() {
+    let fake = FakeShareCraft::start().await;
+    fake.delay_key_removal(std::time::Duration::from_secs(4));
+    let pc = Pc::signed_in_to(&fake);
+    let t = std::time::Instant::now();
+    let (code, out, err) = pc.run_env(&["logout", &fake.server.uri()], &[("DRIVECRAFT_KEY_REMOVE_TIMEOUT_MS", "300")]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(t.elapsed() < std::time::Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(out.contains("Computers page") && !out.contains(KEY) && !err.contains(KEY), "{out}");
+    assert!(drivecraft::sharecraft_auth::load(&pc.home.path().join("sharecraft-signins.bin")).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logout_with_corrupt_signins_file() {
+    let fake = FakeShareCraft::start().await;
+    let pc = Pc::signed_in_to(&fake);
+    let store = pc.home.path().join("sharecraft-signins.bin");
+    std::fs::write(&store, b"this is not a sign-in file").unwrap();
+    let (code, out, err) = pc.run(&["logout", &fake.server.uri()]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(!store.exists(), "the unreadable file is removed");
+    assert!(out.contains("all ShareCraft sign-ins on this computer were cleared"), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logout_of_everything_with_one_server_failing() {
+    let good = FakeShareCraft::start().await;
+    let bad = FakeShareCraft::start().await;
+    bad.fault("keys/current", 0, 5, 500, json!({"error": "boom"}));
+    let pc = Pc { home: tempfile::tempdir().unwrap(), work: tempfile::tempdir().unwrap() };
+    let store = pc.home.path().join("sharecraft-signins.bin");
+    save(&store, &sign_in_for(good.url())).unwrap();
+    save(&store, &sign_in_for(bad.url())).unwrap();
+    let (code, out, err) = pc.run(&["logout"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(good.count_requests("DELETE /api/sync/v1/keys/current"), 1);
+    assert_eq!(bad.count_requests("DELETE /api/sync/v1/keys/current"), 1);
+    assert_eq!(out.matches("Computers page").count(), 1, "one warning: {out}");
+    assert!(!out.contains(KEY) && !err.contains(KEY));
+    assert!(!store.exists());
+}
