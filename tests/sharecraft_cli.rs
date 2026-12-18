@@ -1,4 +1,4 @@
-//! Connecting ShareCraft libraries from the command line, against the stand-in server.
+﻿//! Connecting ShareCraft libraries from the command line, against the stand-in server.
 //! The real `drivecraft` program is run, with its own data folder.
 
 mod common;
@@ -257,4 +257,179 @@ async fn bare_sync_continues_past_a_missing_sharecraft_sign_in() {
     let (code, out, _) = pc.run(&["sync", "aaa", "--no-seed"]);
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("aaa: stopped:"), "{out}");
+}
+
+// ---- open-link ----------------------------------------------------------------
+
+fn open_link_arg(server: &str, library: &str, item: &str, name: &str) -> String {
+    format!("drivecraft:open?server={server}&library={library}&item={item}&name={name}")
+}
+
+/// Runs `open-link` and returns (exit code, output, errors, the path printed).
+fn open_it(pc: &Pc, link: &str) -> (i32, String, String, Option<PathBuf>) {
+    let (code, out, err) = pc.run(&["open-link", link, "--no-launch"]);
+    let path = out.lines().find_map(|l| l.strip_prefix("path: ")).map(PathBuf::from);
+    (code, out, err, path)
+}
+
+fn opened_root(pc: &Pc) -> PathBuf {
+    pc.home.path().join("opened files")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_link_downloads_into_opened_files() {
+    let fake = FakeShareCraft::start().await;
+    let id = fake.put("docs/q.txt", b"quarterly");
+    let pc = Pc::signed_in_to(&fake);
+    let link = open_link_arg(fake.server.uri().trim_end_matches('/'), LIBRARY, &id, "q.txt");
+
+    let (code, out, err, path) = open_it(&pc, &link);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let path = path.expect("a path is printed");
+    assert!(path.starts_with(opened_root(&pc)), "{path:?}");
+    let rel: Vec<_> = path.strip_prefix(opened_root(&pc)).unwrap().components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+    assert_eq!(&rel[1..], ["Main", "Documents", "docs", "q.txt"], "{rel:?}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "quarterly");
+    assert!(out.contains("launch: default") && out.contains("read-only: no"), "{out}");
+
+    // Only the one file came down.
+    fake.put("docs/other.txt", b"other");
+    assert!(!path.parent().unwrap().join("other.txt").exists());
+    let all = pc.catalog().connections().unwrap();
+    assert_eq!(all.len(), 1);
+    assert!(all[0].opened_only);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_link_uses_synced_copy() {
+    let fake = FakeShareCraft::start().await;
+    let id = fake.put("docs/q.txt", b"quarterly");
+    let pc = Pc::signed_in_to(&fake);
+    let server = fake.server.uri();
+    let folder = pc.folder("docs-sync");
+    let (code, out, err) = pc.run(&["connect", &server, "--library", "Main/Documents", "--folder", folder.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}\n{err}");
+
+    let link = open_link_arg(server.trim_end_matches('/'), LIBRARY, &id, "q.txt");
+    let (code, out, err, path) = open_it(&pc, &link);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let path = path.unwrap();
+    assert!(path.starts_with(&folder), "{path:?}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "quarterly");
+    assert!(!opened_root(&pc).exists(), "no second copy");
+    assert_eq!(pc.catalog().connections().unwrap().len(), 1);
+
+    // Already on disk: opened without asking the server for anything more.
+    let before = fake.requests().len();
+    let (code, _, err, again) = open_it(&pc, &link);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(again.unwrap(), path);
+    assert_eq!(fake.requests().len(), before + 1, "only the item itself is asked for: {:?}", fake.requests());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_link_second_time_keeps_edits() {
+    let fake = FakeShareCraft::start().await;
+    let id = fake.put("q.txt", b"quarterly");
+    let pc = Pc::signed_in_to(&fake);
+    let link = open_link_arg(fake.server.uri().trim_end_matches('/'), LIBRARY, &id, "q.txt");
+
+    let (code, out, err, path) = open_it(&pc, &link);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let path = path.unwrap();
+    std::fs::write(&path, "my edit, longer than before").unwrap();
+
+    let (code, out, err, again) = open_it(&pc, &link);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(again.unwrap(), path);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "my edit, longer than before");
+    assert_eq!(pc.catalog().connections().unwrap().len(), 1, "the same connection is reused");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_link_unknown_server_asks_first() {
+    let known = FakeShareCraft::start().await;
+    let stranger = FakeShareCraft::start().await;
+    let id = stranger.put("q.txt", b"x");
+    let pc = Pc::signed_in_to(&known);
+    let stranger_url = stranger.server.uri();
+    let link = open_link_arg(stranger_url.trim_end_matches('/'), LIBRARY, &id, "q.txt");
+
+    let (code, out, err, _) = open_it(&pc, &link);
+    assert_ne!(code, 0, "{out}");
+    assert!(err.contains(stranger_url.trim_end_matches('/')), "the server's address is named: {err}");
+    assert!(err.contains("drivecraft login"), "{err}");
+    assert!(stranger.requests().is_empty(), "nothing reached the server: {:?}", stranger.requests());
+    assert!(known.requests().is_empty());
+    assert!(pc.catalog().connections().unwrap().is_empty());
+    assert!(!opened_root(&pc).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_link_folder_refused() {
+    let fake = FakeShareCraft::start().await;
+    let id = fake.mkdir("docs");
+    let pc = Pc::signed_in_to(&fake);
+    let link = open_link_arg(fake.server.uri().trim_end_matches('/'), LIBRARY, &id, "docs");
+    let (code, _, err, _) = open_it(&pc, &link);
+    assert_ne!(code, 0);
+    assert!(err.contains("Only files open on the desktop."), "{err}");
+    assert!(pc.catalog().connections().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_link_gone() {
+    let fake = FakeShareCraft::start().await;
+    let id = fake.put("q.txt", b"x");
+    fake.remove("q.txt");
+    let pc = Pc::signed_in_to(&fake);
+    let link = open_link_arg(fake.server.uri().trim_end_matches('/'), LIBRARY, &id, "q.txt");
+    let (code, _, err, _) = open_it(&pc, &link);
+    assert_ne!(code, 0);
+    assert!(err.contains("This file is no longer in ShareCraft."), "{err}");
+    assert!(pc.catalog().connections().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_link_read_only() {
+    let fake = FakeShareCraft::start().await;
+    fake.set_libraries(vec![lib(LIBRARY, "Main", "Documents", true, false, 10)]);
+    let id = fake.put("q.txt", b"x");
+    let pc = Pc::signed_in_to(&fake);
+    let link = open_link_arg(fake.server.uri().trim_end_matches('/'), LIBRARY, &id, "q.txt");
+    let (code, out, err, path) = open_it(&pc, &link);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("read-only: yes"), "{out}");
+    assert!(path.unwrap().is_file());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_link_executable_revealed() {
+    let fake = FakeShareCraft::start().await;
+    let id = fake.put("run.exe", b"MZ");
+    let xlsx = fake.put("sheet.xlsx", b"PK");
+    let pc = Pc::signed_in_to(&fake);
+    let server = fake.server.uri();
+    let server = server.trim_end_matches('/');
+
+    // The name in the link is only for show: the server's name decides.
+    let (code, out, err, path) = open_it(&pc, &open_link_arg(server, LIBRARY, &id, "notes.txt"));
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("launch: reveal"), "{out}");
+    assert!(path.unwrap().is_file());
+
+    // No Craft app is installed beside the test program, so it falls back.
+    let (code, out, err, _) = open_it(&pc, &open_link_arg(server, LIBRARY, &xlsx, "sheet.xlsx"));
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("launch: default"), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_link_unknown_verb() {
+    let fake = FakeShareCraft::start().await;
+    let pc = Pc::signed_in_to(&fake);
+    let (code, _, err, _) = open_it(&pc, "drivecraft:join?server=https%3A%2F%2Fexample.com&room=1");
+    assert_ne!(code, 0);
+    assert!(err.contains("Update DriveCraft"), "{err}");
+    assert!(fake.requests().is_empty());
 }

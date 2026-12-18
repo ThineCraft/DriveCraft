@@ -1,4 +1,4 @@
-//! Where DriveCraft keeps its settings, saved sign-in and catalog on this machine,
+﻿//! Where DriveCraft keeps its settings, saved sign-in and catalog on this machine,
 //! and the operations the command line and the desktop app both perform on them.
 
 use crate::any_remote::AnyRemote;
@@ -101,6 +101,17 @@ impl Home {
 
     pub fn authenticator(&self) -> Result<Authenticator> {
         Authenticator::new(self.app()?, self.dir.join("signin.bin"))
+    }
+
+    /// Where files opened from ShareCraft links are kept for libraries that are not connected.
+    /// With DRIVECRAFT_HOME set (tests), opened files inside it; otherwise ShareCraft opened files.
+    pub fn opened_root(&self) -> PathBuf {
+        if std::env::var_os("DRIVECRAFT_HOME").is_some() {
+            return self.dir.join("opened files");
+        }
+        directories::UserDirs::new()
+            .map(|d| d.home_dir().join("ShareCraft opened files"))
+            .unwrap_or_else(|| self.dir.join("opened files"))
     }
 
     /// Where the ShareCraft device keys are kept, beside `signin.bin`.
@@ -351,7 +362,7 @@ pub struct ShareCraftConnected {
     pub folder_had_files: bool,
 }
 
-fn folder_name(s: &str) -> String {
+pub fn folder_name(s: &str) -> String {
     let n: String = s
         .chars()
         .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c })

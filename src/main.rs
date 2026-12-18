@@ -1,4 +1,4 @@
-use anyhow::{anyhow, bail, Result};
+﻿use anyhow::{anyhow, bail, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use drivecraft::any_remote::AnyRemote;
 use drivecraft::auth::{self, Authenticator};
@@ -221,6 +221,13 @@ enum Cmd {
         file: PathBuf,
         #[arg(long, default_value = "")]
         comment: String,
+    },
+    /// Open a file from a ShareCraft link (drivecraft:open?...): bring it down and open it.
+    OpenLink {
+        link: String,
+        /// Bring the file down and say how it would open, but start no program.
+        #[arg(long)]
+        no_launch: bool,
     },
     /// Check this machine's setup.
     Doctor,
@@ -1043,6 +1050,16 @@ async fn run(cli: Cli) -> Result<bool> {
             }
             for b in list {
                 println!("{}  {}  {}/{}  ({}, deleted by {})", b.id, b.deleted_at, b.from, b.name, human_bytes(b.size), b.deleted_by);
+            }
+        }
+        Cmd::OpenLink { link, no_launch } => {
+            let parsed = drivecraft::openlink::parse(&link).map_err(|e| anyhow!("{e}"))?;
+            let opened = drivecraft::opener::open_link(&home, &parsed, drivecraft::problems::unix_now()).await.map_err(|e| anyhow!("{e}"))?;
+            println!("path: {}", opened.path.display());
+            println!("launch: {}", drivecraft::opener::launch_word(opened.launch));
+            println!("read-only: {}", if opened.read_only { "yes" } else { "no" });
+            if !no_launch {
+                drivecraft::opener::launch(&opened)?;
             }
         }
         Cmd::Doctor => {

@@ -1,0 +1,257 @@
+﻿//! Opening a file from a `drivecraft:open?...` link: find it on the ShareCraft server with
+//! DriveCraft's own sign-in, bring it down (the synced copy when that library is already
+//! connected, otherwise a copy kept in step in the "opened files" folder), and decide which
+//! app should open it.
+
+use crate::apptable::{self, CraftApp, Launch};
+use crate::catalog::{Catalog, Connection, Mode};
+use crate::engine::{Engine, Options};
+use crate::home::{self, Home, NotSignedIn};
+use crate::openlink::OpenLink;
+use crate::remote::{ItemKind, Remote, RemoteError, RemoteItem};
+use crate::sharecraft::ShareCraftRemote;
+use crate::site::Service;
+use std::path::{Path, PathBuf};
+
+/// A file brought down and ready to open.
+#[derive(Debug, Clone)]
+pub struct Opened {
+    pub path: PathBuf,
+    pub read_only: bool,
+    pub launch: Launch,
+    pub conn_id: i64,
+}
+
+#[derive(Debug)]
+pub enum OpenError {
+    /// DriveCraft has no sign-in for this server. Nothing was sent to it.
+    NotSignedIn { server: url::Url },
+    Folder,
+    Gone,
+    Refused(String),
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenError::NotSignedIn { server } => {
+                let s = server.as_str().trim_end_matches('/');
+                write!(f, "DriveCraft is not signed in to {s}, so it did not open the file. If you trust that server, run: drivecraft login {s}")
+            }
+            OpenError::Folder => write!(f, "Only files open on the desktop."),
+            OpenError::Gone => write!(f, "This file is no longer in ShareCraft."),
+            OpenError::Refused(why) => write!(f, "{why}"),
+            OpenError::Other(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
+impl From<anyhow::Error> for OpenError {
+    fn from(e: anyhow::Error) -> Self {
+        OpenError::Other(e)
+    }
+}
+
+fn other(e: impl Into<anyhow::Error>) -> OpenError {
+    OpenError::Other(e.into())
+}
+
+fn from_remote(e: RemoteError) -> OpenError {
+    match e {
+        RemoteError::NotFound(_) => OpenError::Gone,
+        RemoteError::Forbidden(_) => OpenError::Refused("You do not have access to this file in ShareCraft.".into()),
+        RemoteError::Unauthorized(why) => OpenError::Refused(why),
+        e => OpenError::Other(e.into()),
+    }
+}
+
+/// The folder Craft apps are installed in: beside this program.
+pub fn install_dir() -> PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default()
+}
+
+/// Which app opens a file called `server_name`, given the Craft apps found in `install_dir`.
+/// A Craft kind whose app is not installed falls back to the default app.
+pub fn launch_decision(server_name: &str, install_dir: &Path) -> Launch {
+    match apptable::launch_for(server_name) {
+        Launch::Craft(app) if apptable::craft_exe(app, install_dir).is_none() => Launch::Default,
+        l => l,
+    }
+}
+
+/// The name the CLI prints for a launch decision.
+pub fn launch_word(l: Launch) -> &'static str {
+    match l {
+        Launch::Craft(CraftApp::GridCraft) => "craft:gridcraft",
+        Launch::Craft(CraftApp::WordCraft) => "craft:wordcraft",
+        Launch::Craft(CraftApp::PdfCraft) => "craft:pdfcraft",
+        Launch::Craft(CraftApp::SolidCraft) => "craft:solidcraft",
+        Launch::Default => "default",
+        Launch::Reveal => "reveal",
+    }
+}
+
+/// Starts the app the decision names. Reveal only shows the file in File Explorer.
+pub fn launch(opened: &Opened) -> anyhow::Result<()> {
+    match opened.launch {
+        Launch::Craft(app) => {
+            let exe = apptable::craft_exe(app, &install_dir()).ok_or_else(|| anyhow::anyhow!("{} is not installed", app.exe_name()))?;
+            std::process::Command::new(exe).arg(&opened.path).spawn()?;
+        }
+        Launch::Default => open::that(&opened.path)?,
+        Launch::Reveal => reveal(&opened.path)?,
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn reveal(path: &Path) -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn()?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn reveal(path: &Path) -> anyhow::Result<()> {
+    open::that(path.parent().unwrap_or(path))?;
+    Ok(())
+}
+
+fn rel_to_path(base: &Path, rel: &str) -> PathBuf {
+    base.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+}
+
+/// Brings the file down and says how to open it. Nothing is sent to the server unless
+/// DriveCraft is already signed in to it.
+pub async fn open_link(home: &Home, link: &OpenLink, now: i64) -> Result<Opened, OpenError> {
+    let server = link.server.as_str().trim_end_matches('/').to_string();
+    let signed = home.sharecraft_signin(&server).map_err(|e| match e.downcast_ref::<NotSignedIn>() {
+        Some(_) => OpenError::NotSignedIn { server: link.server.clone() },
+        None => OpenError::Other(e),
+    })?;
+    let remote = ShareCraftRemote::new(signed.server, signed.key);
+
+    let item = remote.item(&link.library, &link.item).await.map_err(from_remote)?;
+    if item.deleted {
+        return Err(OpenError::Gone);
+    }
+    if item.kind != ItemKind::File || item.is_root {
+        return Err(OpenError::Folder);
+    }
+    // The server's name for the file decides, never the name in the link.
+    let launch = launch_decision(&item.name, &install_dir());
+
+    let cat = home.catalog()?;
+    let _lock = home.sync_lock().map_err(|_| {
+        OpenError::Refused("DriveCraft is synchronizing right now. Try opening the file again in a moment.".into())
+    })?;
+    let existing = cat.connections().map_err(other)?;
+    let connected = existing.iter().find(|c| {
+        c.service == Service::ShareCraft && !c.opened_only && c.drive_id == link.library && c.web_url.trim_end_matches('/') == server
+    });
+
+    let (path, read_only, conn_id) = match connected {
+        Some(conn) => {
+            let local = |cat: &Catalog| -> Result<Option<PathBuf>, OpenError> {
+                let row = cat.local_get(conn.id, &item.id).map_err(other)?;
+                Ok(row.map(|r| rel_to_path(&conn.local_path, &r.rel_path)).filter(|p| p.is_file()))
+            };
+            let path = match local(&cat)? {
+                Some(p) => p,
+                None => {
+                    run_engine(&cat, &remote, conn).await?;
+                    local(&cat)?.ok_or_else(|| OpenError::Other(anyhow::anyhow!("The file could not be brought down from ShareCraft.")))?
+                }
+            };
+            (path, conn.read_only, conn.id)
+        }
+        None => {
+            let conn = opened_connection(home, &cat, &remote, &existing, link, &server).await?;
+            let ancestors = ancestors_of(&remote, &link.library, &item).await?;
+            cat.track_opened(conn.id, &item, &ancestors, now).map_err(other)?;
+            run_engine(&cat, &remote, &conn).await?;
+            let kept = cat.opened_files(conn.id).map_err(other)?;
+            let rel = kept.iter().find(|f| f.item_id == item.id).map(|f| f.rel_path.clone()).unwrap_or_default();
+            let path = rel_to_path(&conn.local_path, &rel);
+            if rel.is_empty() || !path.is_file() {
+                return Err(OpenError::Other(anyhow::anyhow!("The file could not be brought down from ShareCraft.")));
+            }
+            (path, conn.read_only, conn.id)
+        }
+    };
+    Ok(Opened { path, read_only, launch, conn_id })
+}
+
+async fn run_engine(cat: &Catalog, remote: &ShareCraftRemote, conn: &Connection) -> Result<(), OpenError> {
+    let conn = cat.connection_by_id(conn.id).map_err(other)?;
+    Engine::new(cat, remote, conn, Options::default()).run().await.map_err(other)?;
+    Ok(())
+}
+
+/// The folders above the file, nearest first, up to and including the library root.
+async fn ancestors_of(remote: &ShareCraftRemote, library: &str, item: &RemoteItem) -> Result<Vec<RemoteItem>, OpenError> {
+    let mut out = Vec::new();
+    let mut next = item.parent_id.clone();
+    while let Some(id) = next {
+        if out.len() >= 100 {
+            return Err(OpenError::Other(anyhow::anyhow!("The file is too deep in ShareCraft's folders to open.")));
+        }
+        let parent = remote.item(library, &id).await.map_err(from_remote)?;
+        next = if parent.is_root { None } else { parent.parent_id.clone() };
+        out.push(parent);
+    }
+    Ok(out)
+}
+
+/// The connection that keeps this library's opened files, made if there is none yet.
+async fn opened_connection(
+    home: &Home,
+    cat: &Catalog,
+    remote: &ShareCraftRemote,
+    existing: &[Connection],
+    link: &OpenLink,
+    server: &str,
+) -> Result<Connection, OpenError> {
+    if let Some(c) = existing
+        .iter()
+        .find(|c| c.service == Service::ShareCraft && c.opened_only && c.drive_id == link.library && c.web_url.trim_end_matches('/') == server)
+    {
+        return Ok(c.clone());
+    }
+    let libs = remote.libraries().await.map_err(from_remote)?;
+    let lib = libs
+        .iter()
+        .find(|l| l.id.eq_ignore_ascii_case(&link.library))
+        .ok_or_else(|| OpenError::Refused("You cannot open this library on that ShareCraft server.".into()))?;
+
+    let host = link.server.host_str().unwrap_or("server");
+    let host = match link.server.port() {
+        Some(p) => format!("{host}_{p}"),
+        None => host.to_string(),
+    };
+    let base = home.opened_root().join(home::folder_name(&host)).join(home::folder_name(&lib.site));
+    let mut folder = base.join(home::folder_name(&lib.name));
+    if existing.iter().any(|c| c.local_path == folder) {
+        folder = base.join(home::folder_name(&format!("{} ({})", lib.name, lib.id.chars().take(8).collect::<String>())));
+    }
+    let mut name = format!("Opened files: {}/{} ({host})", lib.site, lib.name);
+    if cat.connection(&name).map_err(other)?.is_some() {
+        name = format!("{name} {}", lib.id);
+    }
+    std::fs::create_dir_all(&folder).map_err(other)?;
+    cat.add_connection_with(
+        &name,
+        &lib.id,
+        server,
+        &folder,
+        Mode::Sync,
+        Service::ShareCraft,
+        crate::remote::HashKind::Sha256,
+        lib.read_only,
+        true,
+    )
+    .map_err(other)
+}

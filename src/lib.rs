@@ -1,4 +1,4 @@
-//! DriveCraft: an open-source synchronization client for SharePoint, OneDrive for
+﻿//! DriveCraft: an open-source synchronization client for SharePoint, OneDrive for
 //! work, and (later) ShareCraft.
 
 pub mod access;
@@ -20,6 +20,7 @@ pub mod any_remote;
 pub mod hashing;
 pub mod apptable;
 pub mod openlink;
+pub mod opener;
 pub mod synclink;
 pub mod sysinfo;
 pub mod takeover;
