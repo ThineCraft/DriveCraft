@@ -786,6 +786,14 @@ impl FakeShareCraft {
         self.with(|st| st.touch(LIBRARY, Kind::Relist))
     }
 
+    /// The server asks for this folder to be listed again, as it does for the root.
+    pub fn relist_folder(&self, path: &str) {
+        self.with(|st| {
+            let id = st.resolve(path).expect("folder");
+            st.touch(&id, Kind::Relist)
+        })
+    }
+
     pub fn set_live(&self, path: &str, live: bool) {
         self.with(|st| {
             let id = st.resolve(path).expect("item");

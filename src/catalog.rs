@@ -9,7 +9,7 @@
 
 use crate::remote::{HashKind, ItemKind, RemoteItem};
 use crate::site::Service;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use rusqlite::{params, OptionalExtension, Row};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -452,6 +452,9 @@ impl Catalog {
     }
 
     pub fn set_mode(&self, id: i64, mode: Mode) -> Result<()> {
+        if mode == Mode::Ingest && self.connection_by_id(id)?.opened_only {
+            bail!("a connection that keeps only opened files cannot ingest a folder");
+        }
         self.db.execute(
             "UPDATE connections SET mode = ? WHERE id = ?",
             params![mode.as_str(), id],
@@ -827,8 +830,13 @@ impl Catalog {
     /// Whatever has no copy on this computer yet is queued for the next run.
     pub fn track_opened(&self, conn_id: i64, item: &RemoteItem, ancestors: &[RemoteItem], now: i64) -> Result<()> {
         let conn = self.connection_by_id(conn_id)?;
+        if !conn.opened_only {
+            bail!("only a connection that keeps opened files can track one");
+        }
+        let tx = self.db.unchecked_transaction()?;
         for it in ancestors.iter().chain(std::iter::once(item)) {
-            if self.remote_get(conn_id, &it.id)?.is_none() {
+            // A row the library marked deleted is refreshed too.
+            if self.remote_get(conn_id, &it.id)?.is_none_or(|r| r.deleted) {
                 self.upsert_remote_clean(&conn, it)?;
             }
             if self.local_get(conn_id, &it.id)?.is_none() && !it.is_root {
@@ -836,13 +844,35 @@ impl Catalog {
             }
         }
         let rel = self.remote_get(conn_id, &item.id)?.map(|r| self.remote_path(conn_id, &r)).transpose()?.flatten();
-        self.db.execute(
+        tx.execute(
             "INSERT INTO opened_files(conn_id, item_id, opened_at, rel_path) VALUES(?1,?2,?3,?4)
              ON CONFLICT(conn_id, item_id) DO UPDATE SET opened_at = excluded.opened_at,
                rel_path = COALESCE(excluded.rel_path, opened_files.rel_path)",
             params![conn_id, item.id, now, rel],
         )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Where an opened file is on this computer and whether it holds changes the library
+    /// has not been sent: changed since it was last synchronized, or kept here after the
+    /// library lost it.
+    fn opened_state(&self, conn: &Connection, item_id: &str, stored: Option<String>) -> Result<(String, bool)> {
+        let local = self.local_get(conn.id, item_id)?;
+        let live = self.remote_get(conn.id, item_id)?.filter(|r| !r.deleted);
+        let live_path = live.map(|r| self.remote_path(conn.id, &r)).transpose()?.flatten();
+        let rel_path = local.as_ref().map(|l| l.rel_path.clone()).or(live_path).or(stored).unwrap_or_default();
+        let here = (!rel_path.is_empty())
+            .then(|| conn.local_path.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR)))
+            .and_then(|p| crate::engine::stat(&p))
+            .filter(|s| !s.is_dir);
+        let unsent = match (&local, here) {
+            (Some(l), Some(s)) => s.size != l.size || s.mtime_ns != l.mtime_ns,
+            // No longer synchronized (deleted in the library, kept here): only here.
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        Ok((rel_path, unsent))
     }
 
     /// The files kept by an opened-only connection.
@@ -855,34 +885,26 @@ impl Catalog {
             st.query_map([conn_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         let mut out = Vec::new();
         for (item_id, opened_at, stored) in rows {
-            let local = self.local_get(conn_id, &item_id)?;
-            let live = self.remote_get(conn_id, &item_id)?.filter(|r| !r.deleted);
-            let live_path = live.map(|r| self.remote_path(conn_id, &r)).transpose()?.flatten();
-            let rel_path = local.as_ref().map(|l| l.rel_path.clone()).or(live_path).or(stored).unwrap_or_default();
-            let on_disk = (!rel_path.is_empty()).then(|| conn.local_path.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR)));
-            let meta = on_disk.as_ref().and_then(|p| std::fs::metadata(p).ok()).filter(|m| m.is_file());
-            let unsent = match (&local, meta) {
-                // Changed here since it was last synchronized.
-                (Some(l), Some(m)) => {
-                    let mtime = m
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos() as i64)
-                        .unwrap_or(0);
-                    m.len() != l.size || mtime != l.mtime_ns
-                }
-                // A file no longer tracked (deleted in the library, kept here): only here.
-                (None, Some(_)) => true,
-                _ => false,
-            };
+            let (rel_path, unsent) = self.opened_state(&conn, &item_id, stored)?;
             out.push(OpenedFile { item_id, rel_path, opened_at, unsent });
         }
         Ok(out)
     }
 
-    /// Stop keeping one opened file. Nothing on disk is touched; the folders above it stay.
+    /// Stop keeping one opened file, unless it holds changes not sent yet. Nothing on
+    /// disk is touched; the folders above it stay. (Deleting an opened file on this
+    /// computer does this too: it is no longer kept, and stays in the library.)
     pub fn forget_opened(&self, conn_id: i64, item_id: &str) -> Result<()> {
+        let conn = self.connection_by_id(conn_id)?;
+        let stored: Option<Option<String>> = self
+            .db
+            .query_row("SELECT rel_path FROM opened_files WHERE conn_id = ? AND item_id = ?", params![conn_id, item_id], |r| r.get(0))
+            .optional()?;
+        if let Some(stored) = stored {
+            if self.opened_state(&conn, item_id, stored)?.1 {
+                bail!("this file has unsent changes on this computer, so it is still kept");
+            }
+        }
         let tx = self.db.unchecked_transaction()?;
         tx.execute("DELETE FROM opened_files WHERE conn_id = ? AND item_id = ?", params![conn_id, item_id])?;
         tx.execute("DELETE FROM local_items WHERE conn_id = ? AND id = ?", params![conn_id, item_id])?;
@@ -890,7 +912,6 @@ impl Catalog {
         tx.commit()?;
         Ok(())
     }
-
     // ---- what this person may not open ----------------------------------------
     /// The server refused this person an item. It is left alone, with no problem
     /// recorded, until the change feed mentions it again.

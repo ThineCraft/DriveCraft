@@ -100,13 +100,13 @@ impl Report {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Stat {
-    size: u64,
-    mtime_ns: i64,
-    is_dir: bool,
+pub(crate) struct Stat {
+    pub(crate) size: u64,
+    pub(crate) mtime_ns: i64,
+    pub(crate) is_dir: bool,
 }
 
-fn stat(path: &Path) -> Option<Stat> {
+pub(crate) fn stat(path: &Path) -> Option<Stat> {
     let m = std::fs::metadata(path).ok()?;
     let mtime_ns = m
         .modified()
@@ -499,6 +499,9 @@ impl<'a, R: Remote> Engine<'a, R> {
     }
 
     async fn work(&mut self) -> Result<()> {
+        if self.conn.opened_only && self.conn.mode == Mode::Ingest {
+            bail!("this connection keeps only opened files, so it can never ingest a folder");
+        }
         match self.conn.mode {
             Mode::Ingest => {
                 if self.conn.read_only {
@@ -1680,7 +1683,13 @@ impl<'a, R: Remote> Engine<'a, R> {
         if self.conn.opened_only {
             new_dirs.clear();
             new_files.clear();
-            missing.clear();
+            // An opened file deleted on this computer is no longer kept; it stays in the
+            // library. (Folders above it are not touched.)
+            for l in missing.drain(..).filter(|l| l.kind == ItemKind::File) {
+                if !self.opts.dry_run && !self.abs(&l.rel_path).exists() {
+                    self.cat.forget_opened(self.id(), &l.id)?;
+                }
+            }
         }
 
         // A file that vanished and one that appeared with the same content is a move.
