@@ -153,7 +153,7 @@ pub async fn open_link(home: &Home, link: &OpenLink, now: i64) -> Result<Opened,
     }
 
     let cat = home.catalog()?;
-    let _lock = home.sync_lock().map_err(|_| {
+    let _lock = home.sync_lock_waiting().await.map_err(|_| {
         OpenError::Refused("DriveCraft is synchronizing right now. Try opening the file again in a moment.".into())
     })?;
     let existing = cat.connections().map_err(other)?;
@@ -273,4 +273,108 @@ async fn opened_connection(
         true,
     )
     .map_err(other)
+}
+
+
+// ---- tidying, listing and removing opened files -----------------------------------
+
+/// Opened files not touched for this long are tidied away (D422).
+pub const TIDY_AFTER_SECS: i64 = 30 * 86_400;
+
+/// One opened file, as listed.
+#[derive(Debug, Clone)]
+pub struct OpenedListing {
+    pub conn_id: i64,
+    pub item_id: String,
+    pub path: PathBuf,
+    pub opened_at: i64,
+    pub unsent: bool,
+}
+
+/// Every file the opened-files connections keep, with where it is on this computer.
+pub fn list_opened(home: &Home) -> anyhow::Result<Vec<OpenedListing>> {
+    let cat = home.catalog()?;
+    let mut out = Vec::new();
+    for conn in cat.connections()?.into_iter().filter(|c| c.opened_only) {
+        for f in cat.opened_files(conn.id)? {
+            let path = if f.rel_path.is_empty() { PathBuf::new() } else { rel_to_path(&conn.local_path, &f.rel_path) };
+            out.push(OpenedListing { conn_id: conn.id, item_id: f.item_id, path, opened_at: f.opened_at, unsent: f.unsent });
+        }
+    }
+    Ok(out)
+}
+
+/// A path for comparing: canonical when it exists, else made absolute; lower case on Windows.
+fn comparable(p: &Path) -> String {
+    let c = std::fs::canonicalize(p).or_else(|_| std::path::absolute(p)).unwrap_or_else(|_| p.to_path_buf());
+    let s = c.to_string_lossy().to_string();
+    if cfg!(windows) { s.to_lowercase() } else { s }
+}
+
+/// Deletes the local file of an opened file whose row was just forgotten, and the folders
+/// it leaves empty inside the opened-files root. The root itself and anything outside it stay.
+fn delete_local(home: &Home, folder: &Path, path: &Path) -> anyhow::Result<bool> {
+    let root = comparable(&home.opened_root());
+    let inside = |p: &Path| {
+        let c = comparable(p);
+        c.len() > root.len() && c.starts_with(&root) && matches!(c.as_bytes()[root.len()], b'\\' | b'/')
+    };
+    if !inside(folder) || !inside(path) || path.as_os_str().is_empty() {
+        return Ok(false);
+    }
+    let removed = match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    let mut dir = path.parent();
+    while let Some(d) = dir {
+        if !inside(d) || std::fs::remove_dir(d).is_err() {
+            break;
+        }
+        dir = d.parent();
+    }
+    Ok(removed)
+}
+
+/// Removes opened files not opened for 30 days that hold nothing unsent. Only the copy on this
+/// computer goes; the library is never touched. The caller holds the sync lock.
+pub fn tidy(home: &Home, now: i64) -> anyhow::Result<Vec<PathBuf>> {
+    let cat = home.catalog()?;
+    let mut removed = Vec::new();
+    for conn in cat.connections()?.into_iter().filter(|c| c.opened_only) {
+        for f in cat.opened_files(conn.id)? {
+            if now - f.opened_at <= TIDY_AFTER_SECS || f.unsent {
+                continue;
+            }
+            // forget_opened re-checks for unsent changes and refuses; then the file stays.
+            if cat.forget_opened(conn.id, &f.item_id).is_err() {
+                continue;
+            }
+            if f.rel_path.is_empty() {
+                continue;
+            }
+            let path = rel_to_path(&conn.local_path, &f.rel_path);
+            if delete_local(home, &conn.local_path, &path)? {
+                removed.push(path);
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// Removes one opened file by its path: it must be a tracked opened file, with nothing
+/// unsent. Takes the sync lock (waiting for a running synchronization).
+pub async fn remove_opened(home: &Home, path: &Path) -> anyhow::Result<PathBuf> {
+    let _lock = home.sync_lock_waiting().await.map_err(|_| anyhow::anyhow!("DriveCraft is synchronizing right now. Try again in a moment."))?;
+    let want = comparable(path);
+    let found = list_opened(home)?.into_iter().find(|f| !f.path.as_os_str().is_empty() && comparable(&f.path) == want);
+    let Some(f) = found else {
+        anyhow::bail!("{} is not a file kept from a ShareCraft link. See: drivecraft opened", path.display());
+    };
+    let cat = home.catalog()?;
+    cat.forget_opened(f.conn_id, &f.item_id)?;
+    let folder = cat.connection_by_id(f.conn_id)?.local_path;
+    delete_local(home, &folder, &f.path)?;
+    Ok(f.path)
 }

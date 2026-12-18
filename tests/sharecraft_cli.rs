@@ -51,6 +51,7 @@ impl Pc {
             .args(args)
             .current_dir(self.work.path())
             .env("DRIVECRAFT_HOME", self.home.path())
+            .env("DRIVECRAFT_LOCK_WAIT_MS", "300")
             .stdin(Stdio::null())
             .output()
             .unwrap();
@@ -553,4 +554,151 @@ async fn connect_waits_for_a_running_sync() {
     drop(held);
     let (code, out, err) = pc.run(&args);
     assert_eq!(code, 0, "{out}\n{err}");
+}
+
+// ---- tidying and listing opened files -------------------------------------------
+
+const DAY: i64 = 86_400;
+
+fn opened_at_days_ago(pc: &Pc, days: i64) {
+    let db = rusqlite::Connection::open(pc.home.path().join("catalog.db")).unwrap();
+    let then = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 - days * DAY;
+    db.execute("UPDATE opened_files SET opened_at = ?", [then]).unwrap();
+}
+
+fn open_one(fake: &FakeShareCraft, pc: &Pc, path: &str, content: &[u8]) -> PathBuf {
+    let id = fake.put(path, content);
+    let name = path.rsplit('/').next().unwrap();
+    let (code, out, err, p) = open_it(pc, &open_link_arg(fake.server.uri().trim_end_matches('/'), LIBRARY, &id, name));
+    assert_eq!(code, 0, "{out}\n{err}");
+    p.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tidy_removes_after_30_days() {
+    let fake = FakeShareCraft::start().await;
+    let pc = Pc::signed_in_to(&fake);
+    let path = open_one(&fake, &pc, "docs/deep/q.txt", b"quarterly");
+    opened_at_days_ago(&pc, 31);
+
+    let (code, out, err) = pc.run(&["sync", "--no-seed"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(!path.exists(), "the old opened file is tidied away");
+    assert!(!path.parent().unwrap().exists(), "its now-empty folder goes too");
+    assert!(opened_root(&pc).exists(), "the root itself stays");
+    assert!(fake.exists("docs/deep/q.txt"), "the server is untouched");
+    let conn = &pc.catalog().connections().unwrap()[0];
+    assert!(pc.catalog().opened_files(conn.id).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tidy_keeps_recent() {
+    let fake = FakeShareCraft::start().await;
+    let pc = Pc::signed_in_to(&fake);
+    let path = open_one(&fake, &pc, "q.txt", b"quarterly");
+    opened_at_days_ago(&pc, 29);
+    let (code, out, err) = pc.run(&["sync", "--no-seed"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(path.is_file());
+    let conn = &pc.catalog().connections().unwrap()[0];
+    assert_eq!(pc.catalog().opened_files(conn.id).unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tidy_keeps_unsent() {
+    let fake = FakeShareCraft::start().await;
+    let pc = Pc::signed_in_to(&fake);
+    let path = open_one(&fake, &pc, "q.txt", b"quarterly");
+    // An edit that is not sent: the library lost the file, so the copy here is the only one.
+    std::fs::write(&path, "an edit that is longer than the original").unwrap();
+    fake.remove("q.txt");
+    opened_at_days_ago(&pc, 31);
+    let (code, out, err) = pc.run(&["sync", "--no-seed"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "an edit that is longer than the original");
+    let conn = &pc.catalog().connections().unwrap()[0];
+    let kept = pc.catalog().opened_files(conn.id).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].unsent);
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_refused_while_unsent() {
+    let fake = FakeShareCraft::start().await;
+    let pc = Pc::signed_in_to(&fake);
+    let path = open_one(&fake, &pc, "q.txt", b"quarterly");
+    std::fs::write(&path, "an edit that is longer than the original").unwrap();
+    let (code, _, err) = pc.run(&["opened", "--remove", path.to_str().unwrap()]);
+    assert_ne!(code, 0);
+    assert!(err.contains("unsent"), "{err}");
+    assert!(path.is_file());
+    let conn = &pc.catalog().connections().unwrap()[0];
+    assert_eq!(pc.catalog().opened_files(conn.id).unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_deletes_a_tracked_file_only() {
+    let fake = FakeShareCraft::start().await;
+    let pc = Pc::signed_in_to(&fake);
+    let path = open_one(&fake, &pc, "docs/q.txt", b"quarterly");
+    // Something that is not a tracked opened file is refused, wherever it is.
+    let stray = pc.work.path().join("stray.txt");
+    std::fs::write(&stray, "x").unwrap();
+    let (code, _, err) = pc.run(&["opened", "--remove", stray.to_str().unwrap()]);
+    assert_ne!(code, 0, "{err}");
+    assert!(stray.is_file());
+    let untracked = path.parent().unwrap().join("untracked.txt");
+    std::fs::write(&untracked, "x").unwrap();
+    let (code, _, _) = pc.run(&["opened", "--remove", untracked.to_str().unwrap()]);
+    assert_ne!(code, 0);
+    assert!(untracked.is_file());
+
+    // The tracked one goes, with different capitals in the path (Windows).
+    let arg = if cfg!(windows) { path.to_str().unwrap().to_uppercase() } else { path.to_str().unwrap().to_string() };
+    let (code, out, err) = pc.run(&["opened", "--remove", &arg]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(!path.exists());
+    assert!(fake.exists("docs/q.txt"), "the server keeps it");
+    let conn = &pc.catalog().connections().unwrap()[0];
+    assert!(pc.catalog().opened_files(conn.id).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opened_lists_files() {
+    let fake = FakeShareCraft::start().await;
+    let pc = Pc::signed_in_to(&fake);
+    let (code, out, _) = pc.run(&["opened"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("No opened files"), "{out}");
+    let a = open_one(&fake, &pc, "docs/a.txt", b"a");
+    let b = open_one(&fake, &pc, "b.txt", b"b");
+    std::fs::write(&b, "edited, and longer").unwrap();
+    let (code, out, err) = pc.run(&["opened"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let la = out.lines().find(|l| l.contains(a.to_str().unwrap())).unwrap_or_else(|| panic!("{out}"));
+    let lb = out.lines().find(|l| l.contains(b.to_str().unwrap())).unwrap_or_else(|| panic!("{out}"));
+    assert!(!la.contains("unsent") && lb.contains("unsent"), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_link_waits_for_the_sync_to_finish() {
+    let fake = FakeShareCraft::start().await;
+    let id = fake.put("q.txt", b"x");
+    let pc = Pc::signed_in_to(&fake);
+    let held = std::fs::File::create(pc.home.path().join("sync.lock")).unwrap();
+    held.try_lock().unwrap();
+    let link = open_link_arg(fake.server.uri().trim_end_matches('/'), LIBRARY, &id, "q.txt");
+    let child = Command::new(env!("CARGO_BIN_EXE_drivecraft"))
+        .args(["open-link", &link, "--no-launch"])
+        .current_dir(pc.work.path())
+        .env("DRIVECRAFT_HOME", pc.home.path())
+        .env("DRIVECRAFT_LOCK_WAIT_MS", "20000")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    drop(held);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
 }

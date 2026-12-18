@@ -141,6 +141,24 @@ impl Home {
         }
         Ok(lock)
     }
+
+    /// Like `sync_lock`, but waits for a running synchronization to finish: tries every 250 ms
+    /// for up to 60 s (tests shorten this with DRIVECRAFT_LOCK_WAIT_MS), then gives up.
+    pub async fn sync_lock_waiting(&self) -> Result<std::fs::File> {
+        let wait_ms = std::env::var("DRIVECRAFT_LOCK_WAIT_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(60_000);
+        let started = std::time::Instant::now();
+        loop {
+            match self.sync_lock() {
+                Ok(l) => return Ok(l),
+                Err(e) => {
+                    if started.elapsed().as_millis() as u64 >= wait_ms {
+                        return Err(e);
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250.min(wait_ms.max(1)))).await;
+        }
+    }
 }
 
 pub fn absolute(p: &Path) -> Result<PathBuf> {
@@ -426,7 +444,7 @@ pub async fn connect_sharecraft(
 
     // Held until the connection is recorded, so an open from a link cannot slip in between
     // the check for unsent files and the removal of the opened-files connection.
-    let _lock = home.sync_lock().map_err(|_| anyhow!("DriveCraft is synchronizing right now. Try again in a moment."))?;
+    let _lock = home.sync_lock_waiting().await.map_err(|_| anyhow!("DriveCraft is synchronizing right now. Try again in a moment."))?;
     let cat = home.catalog()?;
     let existing = cat.connections()?;
     // A library that only keeps files opened from links is not a connection of the library.

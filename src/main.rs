@@ -229,6 +229,12 @@ enum Cmd {
         #[arg(long)]
         no_launch: bool,
     },
+    /// List the files kept from ShareCraft links, or remove one.
+    Opened {
+        /// Remove this opened file (refused while it has changes not sent yet).
+        #[arg(long, value_name = "PATH")]
+        remove: Option<PathBuf>,
+    },
     /// Check this machine's setup.
     Doctor,
     /// Show what was deleted from a library and is still in the site's recycle bin,
@@ -345,6 +351,22 @@ impl Remotes {
             }
         };
         made.as_ref().map_err(|e| e.as_str())
+    }
+}
+
+/// Tidies opened files away after 30 days. Runs inside the sync that holds the lock.
+fn tidy_opened(home: &Home, dry_run: bool, quiet: bool) {
+    if dry_run {
+        return;
+    }
+    match drivecraft::opener::tidy(home, drivecraft::problems::unix_now()) {
+        Ok(gone) if !quiet => {
+            for p in gone {
+                println!("Tidied away opened file {}", p.display());
+            }
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("Could not tidy opened files: {e:#}"),
     }
 }
 
@@ -683,6 +705,7 @@ async fn run(cli: Cli) -> Result<bool> {
                 ..Default::default()
             };
             let mut ok = sync_once(&cat, &remotes, &log, &conns, &opts, quiet, can_write).await?;
+            tidy_opened(&home, dry_run, quiet);
             println!("Log: {}", log.path.display());
             if let Some(secs) = every {
                 // ShareCraft is asked once a minute at most (D263).
@@ -695,6 +718,7 @@ async fn run(cli: Cli) -> Result<bool> {
                         _ = tokio::signal::ctrl_c() => break,
                     }
                     ok = sync_once(&cat, &remotes, &log, &conns, &opts, true, can_write).await?;
+                    tidy_opened(&home, dry_run, true);
                 }
             }
             return Ok(ok);
@@ -1050,6 +1074,23 @@ async fn run(cli: Cli) -> Result<bool> {
             }
             for b in list {
                 println!("{}  {}  {}/{}  ({}, deleted by {})", b.id, b.deleted_at, b.from, b.name, human_bytes(b.size), b.deleted_by);
+            }
+        }
+        Cmd::Opened { remove } => {
+            if let Some(path) = remove {
+                let gone = drivecraft::opener::remove_opened(&home, &path).await?;
+                println!("Removed {}", gone.display());
+            } else {
+                let files = drivecraft::opener::list_opened(&home)?;
+                if files.is_empty() {
+                    println!("No opened files.");
+                }
+                let now = drivecraft::problems::unix_now();
+                for f in files {
+                    let days = ((now - f.opened_at).max(0)) / 86_400;
+                    let note = if f.unsent { ", unsent changes" } else { "" };
+                    println!("{}  (opened {days} days ago{note})", f.path.display());
+                }
             }
         }
         Cmd::OpenLink { link, no_launch } => {
