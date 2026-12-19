@@ -622,3 +622,395 @@ async fn upload_with_no_stored_version_never_overwrites_a_server_revision() {
     assert_eq!((r.uploaded, r.failed), (0, 0), "{:?}", r.warnings);
     assert!(r.conflicts >= 1, "kept as a conflict, not sent over the top");
 }
+
+// ------------------------------------------------- an opened-files connection --
+
+impl<'a> Rig<'a> {
+    /// A connection that keeps only opened files, with `tracked` (a name at the top of
+    /// the library) opened.
+    async fn opened(fake: &'a FakeShareCraft, tracked: &str) -> Self {
+        Self::opened_in(fake, tracked, Mode::Sync).await
+    }
+
+    async fn opened_in(fake: &'a FakeShareCraft, tracked: &str, mode: Mode) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let cat = Catalog::open_in_memory().unwrap();
+        let conn = cat
+            .add_connection_with(
+                "lib",
+                LIBRARY,
+                &fake.server.uri(),
+                &dir.path().join("local"),
+                mode,
+                drivecraft::site::Service::ShareCraft,
+                HashKind::Sha256,
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(conn.opened_only);
+        let rig = Self { cat, remote: remote(fake), dir, _fake: std::marker::PhantomData };
+        let (items, _) = read_all(&rig.remote, None).await;
+        // The file and every folder above it, as the server describes them.
+        let file = by_name(&items, tracked.rsplit('/').next().unwrap()).clone();
+        let mut above = Vec::new();
+        let mut up = file.parent_id.clone();
+        while let Some(id) = up {
+            let folder = items.iter().find(|i| i.id == id).unwrap().clone();
+            up = folder.parent_id.clone().filter(|_| !folder.is_root);
+            above.push(folder);
+        }
+        rig.cat.track_opened(conn.id, &file, &above, 1_000).unwrap();
+        rig
+    }
+
+    fn conn_id(&self) -> i64 {
+        self.cat.connection("lib").unwrap().unwrap().id
+    }
+}
+
+async fn library_of_three(fake: &FakeShareCraft) {
+    fake.put("a.txt", b"alpha");
+    fake.put("b.txt", b"bravo");
+    fake.put("docs/c.txt", b"charlie");
+}
+
+#[tokio::test]
+async fn opened_only_pulls_only_tracked_items() {
+    let fake = FakeShareCraft::start().await;
+    library_of_three(&fake).await;
+    let rig = Rig::opened(&fake, "b.txt").await;
+    let r = rig.run().await.unwrap();
+    assert_eq!((r.downloaded, r.failed), (1, 0), "{:?}", r.warnings);
+    assert_eq!(rig.read("b.txt").as_deref(), Some("bravo"));
+    assert!(!rig.path("a.txt").exists() && !rig.path("docs").exists());
+    // New things appearing in the library are not brought in either.
+    fake.put("e.txt", b"echo");
+    fake.put("docs/f.txt", b"foxtrot");
+    rig.run().await.unwrap();
+    assert!(!rig.path("e.txt").exists() && !rig.path("docs").exists());
+    let listed = rig.cat.opened_files(rig.conn_id()).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!((listed[0].rel_path.as_str(), listed[0].opened_at, listed[0].unsent), ("b.txt", 1_000, false));
+}
+
+#[tokio::test]
+async fn opened_only_edit_uploads_with_base() {
+    let fake = FakeShareCraft::start().await;
+    library_of_three(&fake).await;
+    let rig = Rig::opened(&fake, "b.txt").await;
+    rig.run().await.unwrap();
+    let etag = rig.cat.remote_get(rig.conn_id(), &fake.id_of("b.txt").unwrap()).unwrap().unwrap().etag.unwrap();
+
+    rig.write("b.txt", "bravo edited here");
+    assert!(rig.cat.opened_files(rig.conn_id()).unwrap()[0].unsent);
+    let before = fake.upload_starts().len();
+    let r = rig.run().await.unwrap();
+    assert_eq!((r.uploaded, r.failed), (1, 0), "{:?}", r.warnings);
+    assert_eq!(fake.read("b.txt").unwrap(), b"bravo edited here");
+    let starts = fake.upload_starts();
+    assert_eq!(starts.len(), before + 1);
+    assert_eq!(starts[before]["base"], etag.as_str());
+    assert!(!rig.cat.opened_files(rig.conn_id()).unwrap()[0].unsent);
+    assert_eq!(fake.read("a.txt").unwrap(), b"alpha");
+}
+
+#[tokio::test]
+async fn opened_only_newer_server_version_comes_down() {
+    let fake = FakeShareCraft::start().await;
+    library_of_three(&fake).await;
+    let rig = Rig::opened(&fake, "b.txt").await;
+    rig.run().await.unwrap();
+    fake.put("b.txt", b"bravo from the server");
+    fake.put("a.txt", b"alpha changed too");
+    let r = rig.run().await.unwrap();
+    assert_eq!((r.downloaded, r.uploaded), (1, 0));
+    assert_eq!(rig.read("b.txt").as_deref(), Some("bravo from the server"));
+    assert!(!rig.path("a.txt").exists());
+}
+
+#[tokio::test]
+async fn opened_only_conflict_keeps_both() {
+    let fake = FakeShareCraft::start().await;
+    library_of_three(&fake).await;
+    let rig = Rig::opened(&fake, "b.txt").await;
+    rig.run().await.unwrap();
+    rig.write("b.txt", "bravo mine");
+    fake.put("b.txt", b"bravo theirs");
+    let r = rig.run().await.unwrap();
+    assert!(r.conflicts >= 1, "{:?}", r.warnings);
+    assert_eq!(rig.read("b.txt").as_deref(), Some("bravo theirs"));
+    assert_eq!(rig.read("b (local copy).txt").as_deref(), Some("bravo mine"));
+    // The kept copy is not sent anywhere, now or later.
+    rig.run().await.unwrap();
+    assert!(!fake.exists("b (local copy).txt"));
+    assert_eq!(fake.read("b.txt").unwrap(), b"bravo theirs");
+}
+
+#[tokio::test]
+async fn opened_only_ignores_untracked_local_files() {
+    let fake = FakeShareCraft::start().await;
+    library_of_three(&fake).await;
+    let rig = Rig::opened(&fake, "b.txt").await;
+    rig.run().await.unwrap();
+    let starts = fake.upload_starts().len();
+    rig.write("dropped.txt", "put here by the person");
+    rig.write("newdir/inner.txt", "inside");
+    std::fs::rename(rig.path("dropped.txt"), rig.path("dropped2.txt")).unwrap();
+    // The tracked file is deleted here: that is not a deletion in the library either.
+    std::fs::remove_file(rig.path("b.txt")).unwrap();
+    let r = rig.run().await.unwrap();
+    assert_eq!((r.uploaded, r.deleted_remote, r.remote_folders_created, r.failed), (0, 0, 0, 0), "{:?}", r.warnings);
+    assert_eq!(fake.upload_starts().len(), starts);
+    assert!(!fake.exists("dropped.txt") && !fake.exists("dropped2.txt") && !fake.exists("newdir/inner.txt"));
+    assert!(fake.exists("b.txt") && fake.exists("a.txt") && fake.exists("docs/c.txt"));
+    assert!(rig.path("dropped2.txt").exists() && rig.path("newdir/inner.txt").exists());
+    assert!(rig.cat.problems(rig.conn_id()).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn opened_only_full_relist_deletes_nothing() {
+    let fake = FakeShareCraft::start().await;
+    library_of_three(&fake).await;
+    fake.set_page_size(2);
+    let rig = Rig::opened(&fake, "b.txt").await;
+    rig.run().await.unwrap();
+    rig.write("mine.txt", "only here");
+
+    // The bookmark ages out, and a whole new listing is read; things the server no longer
+    // mentions, and files it never told this connection about, are left exactly as they are.
+    fake.expire_bookmarks();
+    fake.remove_silently("a.txt");
+    fake.put("g.txt", b"golf");
+    let starts = fake.listing_starts();
+    let r = rig.run().await.unwrap();
+    assert_eq!(fake.listing_starts() - starts, 1, "a fresh listing was read");
+    assert_eq!((r.deleted_local, r.deleted_remote, r.uploaded, r.failed), (0, 0, 0, 0), "{:?}", r.warnings);
+    assert_eq!(rig.read("b.txt").as_deref(), Some("bravo"));
+    assert!(!rig.path("a.txt").exists() && !rig.path("g.txt").exists() && !rig.path("docs").exists());
+    assert_eq!(rig.read("mine.txt").as_deref(), Some("only here"));
+    assert!(!fake.exists("mine.txt") && fake.exists("docs/c.txt") && fake.exists("b.txt"));
+
+    // The tracked file itself missing from a complete listing is not judged either.
+    fake.expire_bookmarks();
+    fake.remove_silently("b.txt");
+    rig.run().await.unwrap();
+    assert_eq!(rig.read("b.txt").as_deref(), Some("bravo"));
+    assert_eq!(rig.cat.opened_files(rig.conn_id()).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn opened_only_tracked_file_deleted_on_server_kept_if_unsent() {
+    let fake = FakeShareCraft::start().await;
+    library_of_three(&fake).await;
+    let rig = Rig::opened(&fake, "b.txt").await;
+    rig.run().await.unwrap();
+    rig.write("b.txt", "bravo with my edits");
+    fake.remove("b.txt");
+    let r = rig.run().await.unwrap();
+    assert_eq!(r.failed, 0, "{:?}", r.warnings);
+    assert_eq!(rig.read("b.txt").as_deref(), Some("bravo with my edits"), "kept");
+    assert!(!fake.exists("b.txt"), "and not put back");
+    let listed = rig.cat.opened_files(rig.conn_id()).unwrap();
+    assert_eq!((listed[0].rel_path.as_str(), listed[0].unsent), ("b.txt", true), "{listed:?}");
+    // Later runs leave it alone on both sides.
+    let r = rig.run().await.unwrap();
+    assert_eq!((r.uploaded, r.deleted_local), (0, 0));
+    assert_eq!(rig.read("b.txt").as_deref(), Some("bravo with my edits"));
+    assert!(!fake.exists("b.txt"));
+
+    // An unchanged copy goes when the library's goes.
+    let fake2 = FakeShareCraft::start().await;
+    library_of_three(&fake2).await;
+    let rig2 = Rig::opened(&fake2, "b.txt").await;
+    rig2.run().await.unwrap();
+    fake2.remove("b.txt");
+    rig2.run().await.unwrap();
+    assert!(!rig2.path("b.txt").exists());
+}
+#[tokio::test]
+async fn opened_only_refuses_ingest() {
+    let fake = FakeShareCraft::start().await;
+    library_of_three(&fake).await;
+    let rig = Rig::opened_in(&fake, "b.txt", Mode::Ingest).await;
+    std::fs::create_dir_all(rig.path("")).unwrap();
+    rig.write("mine.txt", "would be ingested");
+    let err = rig.run().await.expect_err("never ingests");
+    assert!(format!("{err:#}").contains("opened files"), "{err:#}");
+    assert!(!fake.exists("mine.txt"));
+    // And the mode cannot be changed to Ingest afterwards.
+    let rig = Rig::opened(&fake, "b.txt").await;
+    assert!(rig.cat.set_mode(rig.conn_id(), Mode::Ingest).is_err());
+    assert_eq!(rig.cat.connection("lib").unwrap().unwrap().mode, Mode::Sync);
+}
+
+#[tokio::test]
+async fn opened_only_root_relist_brings_nothing_else() {
+    let fake = FakeShareCraft::start().await;
+    library_of_three(&fake).await;
+    fake.put("docs/x.txt", b"xray");
+    let rig = Rig::opened(&fake, "b.txt").await;
+    rig.run().await.unwrap();
+    let starts = fake.upload_starts().len();
+    // The server asks for the whole library to be listed again.
+    fake.relist_root();
+    let r = rig.run().await.unwrap();
+    assert_eq!((r.uploaded, r.deleted_local, r.deleted_remote, r.failed), (0, 0, 0, 0), "{:?}", r.warnings);
+    assert_eq!(rig.read("b.txt").as_deref(), Some("bravo"));
+    assert!(!rig.path("a.txt").exists() && !rig.path("docs").exists());
+
+    // The same for a folder above a tracked file.
+    let rig2 = Rig::opened(&fake, "c.txt").await;
+    rig2.run().await.unwrap();
+    assert_eq!(rig2.read("docs/c.txt").as_deref(), Some("charlie"));
+    fake.relist_folder("docs");
+    fake.relist_root();
+    let r = rig2.run().await.unwrap();
+    assert_eq!((r.uploaded, r.deleted_local, r.deleted_remote, r.failed), (0, 0, 0, 0), "{:?}", r.warnings);
+    assert!(!rig2.path("a.txt").exists() && !rig2.path("b.txt").exists() && !rig2.path("docs/x.txt").exists());
+    assert_eq!(rig2.read("docs/c.txt").as_deref(), Some("charlie"));
+    assert_eq!(fake.upload_starts().len(), starts);
+}
+
+#[tokio::test]
+async fn forget_refused_while_unsent() {
+    let fake = FakeShareCraft::start().await;
+    library_of_three(&fake).await;
+    let rig = Rig::opened(&fake, "b.txt").await;
+    rig.run().await.unwrap();
+    let (id, item) = (rig.conn_id(), fake.id_of("b.txt").unwrap());
+    rig.write("b.txt", "edits not sent yet");
+    let err = rig.cat.forget_opened(id, &item).expect_err("unsent edits");
+    assert!(err.to_string().contains("unsent"), "{err}");
+    assert_eq!(rig.cat.opened_files(id).unwrap().len(), 1);
+    // Once sent, it can be forgotten; the file stays on disk and is left alone after.
+    rig.run().await.unwrap();
+    rig.cat.forget_opened(id, &item).unwrap();
+    assert!(rig.cat.opened_files(id).unwrap().is_empty());
+    assert!(rig.path("b.txt").exists());
+    fake.put("b.txt", b"changed after forgetting");
+    rig.run().await.unwrap();
+    assert_eq!(rig.read("b.txt").as_deref(), Some("edits not sent yet"));
+}
+
+#[tokio::test]
+async fn opened_only_nested_file_leaves_its_folder_alone() {
+    let fake = FakeShareCraft::start().await;
+    library_of_three(&fake).await;
+    let rig = Rig::opened(&fake, "c.txt").await;
+    rig.run().await.unwrap();
+    assert_eq!(rig.read("docs/c.txt").as_deref(), Some("charlie"));
+    rig.write("docs/x.txt", "dropped next to it");
+    rig.write("docs/sub/y.txt", "deeper");
+    let starts = fake.upload_starts().len();
+    let r = rig.run().await.unwrap();
+    assert_eq!((r.uploaded, r.deleted_remote, r.remote_folders_created, r.failed), (0, 0, 0, 0), "{:?}", r.warnings);
+    assert_eq!(fake.upload_starts().len(), starts);
+    assert!(fake.exists("docs/c.txt") && !fake.exists("docs/x.txt") && !fake.exists("docs/sub/y.txt"));
+    assert!(rig.path("docs/x.txt").exists() && rig.path("docs/sub/y.txt").exists());
+    // Edits to the nested tracked file still go up.
+    rig.write("docs/c.txt", "charlie edited");
+    rig.run().await.unwrap();
+    assert_eq!(fake.read("docs/c.txt").unwrap(), b"charlie edited");
+    assert!(!fake.exists("docs/x.txt"));
+}
+
+#[tokio::test]
+async fn opened_local_delete_forgets() {
+    let fake = FakeShareCraft::start().await;
+    library_of_three(&fake).await;
+    let rig = Rig::opened(&fake, "b.txt").await;
+    rig.run().await.unwrap();
+    std::fs::remove_file(rig.path("b.txt")).unwrap();
+    let r = rig.run().await.unwrap();
+    assert_eq!((r.deleted_remote, r.failed), (0, 0));
+    assert!(fake.exists("b.txt"), "never deleted from the library");
+    assert!(rig.cat.opened_files(rig.conn_id()).unwrap().is_empty(), "no longer an opened file");
+    // So a later change on the server does not bring it back.
+    fake.put("b.txt", b"bravo again");
+    rig.run().await.unwrap();
+    assert!(!rig.path("b.txt").exists());
+}
+
+#[tokio::test]
+async fn opened_local_rename_is_told_to_the_person() {
+    let fake = FakeShareCraft::start().await;
+    library_of_three(&fake).await;
+    let rig = Rig::opened(&fake, "b.txt").await;
+    rig.run().await.unwrap();
+    std::fs::rename(rig.path("b.txt"), rig.path("b renamed.txt")).unwrap();
+    rig.run().await.unwrap();
+    let id = rig.conn_id();
+    assert!(rig.cat.opened_files(id).unwrap().is_empty(), "the renamed file is no longer kept");
+    let listed = rig.cat.problems(id).unwrap();
+    let said: Vec<&str> = listed.iter().map(|p| p.message.as_str()).collect();
+    assert!(
+        listed.iter().any(|p| p.path == "b renamed.txt" && p.message.contains("not sent to ShareCraft")),
+        "{said:?}"
+    );
+    assert!(fake.exists("b.txt") && !fake.exists("b renamed.txt"), "nothing is sent or deleted");
+
+    // A plain delete, with nothing new beside it, says nothing.
+    let rig = Rig::opened(&fake, "a.txt").await;
+    rig.run().await.unwrap();
+    std::fs::remove_file(rig.path("a.txt")).unwrap();
+    rig.run().await.unwrap();
+    assert!(rig.cat.problems(rig.conn_id()).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn track_opened_refuses_an_ordinary_connection_and_refreshes_a_deleted_row() {
+    let fake = FakeShareCraft::start().await;
+    library_of_three(&fake).await;
+    let ordinary = Rig::sharecraft(&fake);
+    let (items, _) = read_all(&ordinary.remote, None).await;
+    let id = ordinary.conn_id();
+    assert!(ordinary.cat.track_opened(id, by_name(&items, "b.txt"), &[], 5).is_err());
+
+    // A row left marked deleted (the library lost the file earlier) is live again when re-opened.
+    let rig = Rig::opened(&fake, "b.txt").await;
+    let cid = rig.conn_id();
+    rig.run().await.unwrap();
+    let (items, _) = read_all(&rig.remote, None).await;
+    let b = by_name(&items, "b.txt").clone();
+    let mut gone = b.clone();
+    gone.deleted = true;
+    rig.cat.apply_delta_page(&rig.cat.connection_by_id(cid).unwrap(), &[gone], None, None).unwrap();
+    assert!(rig.cat.remote_get(cid, &b.id).unwrap().unwrap().deleted);
+    rig.cat.track_opened(cid, &b, &[], 2_000).unwrap();
+    assert!(rig.cat.remote_get(cid, &b.id).unwrap().is_some_and(|r| !r.deleted));
+    assert_eq!(rig.cat.opened_files(cid).unwrap()[0].opened_at, 2_000);
+}
+#[tokio::test]
+async fn zero_byte_local_file_is_uploaded() {
+    let fake = FakeShareCraft::start().await;
+    fake.put("a.txt", b"alpha");
+    let rig = Rig::sharecraft(&fake);
+    rig.run().await.unwrap();
+
+    rig.write("empty.txt", "");
+    let r = rig.run().await.unwrap();
+    assert_eq!((r.uploaded, r.failed), (1, 0), "{:?}", r.warnings);
+    assert_eq!(fake.read("empty.txt").unwrap(), b"");
+    assert_eq!(fake.upload_starts().last().unwrap()["size"], 0);
+
+    // And it stays quiet afterwards.
+    let r = rig.run().await.unwrap();
+    assert_eq!((r.uploaded, r.downloaded, r.failed), (0, 0, 0), "{:?}", r.warnings);
+}
+
+#[tokio::test]
+async fn remove_own_key_is_one_try_and_never_shows_the_key() {
+    let fake = FakeShareCraft::start().await;
+    let r = remote(&fake);
+    r.remove_own_key().await.unwrap();
+    assert_eq!(fake.count_requests("DELETE /api/sync/v1/keys/current"), 1);
+    // The key is gone now; 401 counts as already gone.
+    r.remove_own_key().await.unwrap();
+
+    let fresh = FakeShareCraft::start().await;
+    fresh.fault("keys/current", 0, 5, 500, json!({"error": "boom"}));
+    let e = remote(&fresh).remove_own_key().await.unwrap_err();
+    assert_eq!(fresh.count_requests("keys/current"), 1, "one try only");
+    assert!(!format!("{e:#}").contains(KEY), "{e:#}");
+}

@@ -222,6 +222,19 @@ enum Cmd {
         #[arg(long, default_value = "")]
         comment: String,
     },
+    /// Open a file from a ShareCraft link (drivecraft:open?...): bring it down and open it.
+    OpenLink {
+        link: String,
+        /// Bring the file down and say how it would open, but start no program.
+        #[arg(long)]
+        no_launch: bool,
+    },
+    /// List the files kept from ShareCraft links, or remove one.
+    Opened {
+        /// Remove this opened file (refused while it has changes not sent yet).
+        #[arg(long, value_name = "PATH")]
+        remove: Option<PathBuf>,
+    },
     /// Check this machine's setup.
     Doctor,
     /// Show what was deleted from a library and is still in the site's recycle bin,
@@ -338,6 +351,26 @@ impl Remotes {
             }
         };
         made.as_ref().map_err(|e| e.as_str())
+    }
+}
+
+/// Tidies opened files away after 30 days. Runs inside the sync that holds the lock.
+fn tidy_opened(home: &Home, dry_run: bool, quiet: bool) {
+    if dry_run {
+        return;
+    }
+    match drivecraft::opener::tidy(home, drivecraft::problems::unix_now()) {
+        Ok((gone, warnings)) => {
+            for w in warnings {
+                eprintln!("{w}");
+            }
+            if !quiet {
+                for p in gone {
+                    println!("Tidied away opened file {}", p.display());
+                }
+            }
+        }
+        Err(e) => eprintln!("Could not tidy opened files: {e:#}"),
     }
 }
 
@@ -513,15 +546,28 @@ async fn run(cli: Cli) -> Result<bool> {
         }
         Cmd::Logout { address: Some(typed) } => {
             let server = sharecraft_server(&typed)?;
-            drivecraft::sharecraft_auth::forget(&home.sharecraft_store(), &server)?;
-            println!("Signed out of {server} on this machine. Remove this computer from your ShareCraft Computers page to end its access there too.");
+            match drivecraft::sharecraft_auth::sign_out(&home.sharecraft_store(), &server).await? {
+                drivecraft::sharecraft_auth::KeyRemoval::Removed => println!("Signed out of {server}; this computer's key was removed there too."),
+                drivecraft::sharecraft_auth::KeyRemoval::Cleared => println!(
+                    "The saved ShareCraft sign-ins could not be read, so all ShareCraft sign-ins on this computer were cleared. ShareCraft was not told; this computer may still be listed in ShareCraft's Computers page."
+                ),
+                drivecraft::sharecraft_auth::KeyRemoval::Kept(why) => println!(
+                    "Signed out of {server} on this machine, but ShareCraft could not be told ({why}). This computer may still be listed in ShareCraft's Computers page; remove it there."
+                ),
+            }
         }
         Cmd::Logout { address: None } => {
             if let Ok(auth) = home.authenticator() {
                 auth.logout()?;
             }
-            drivecraft::sharecraft_auth::forget_all(&home.sharecraft_store())?;
+            let res = drivecraft::sharecraft_auth::sign_out_all(&home.sharecraft_store()).await?;
             println!("Signed out on this machine.");
+            if res.cleared_unreadable {
+                println!("The saved ShareCraft sign-ins could not be read, so all ShareCraft sign-ins on this computer were cleared. ShareCraft was not told; this computer may still be listed in ShareCraft's Computers page.");
+            }
+            for (server, why) in res.kept {
+                println!("{server}: ShareCraft could not be told ({why}). This computer may still be listed in ShareCraft's Computers page; remove it there.");
+            }
         }
         Cmd::Whoami => {
             let mut any = false;
@@ -582,6 +628,9 @@ async fn run(cli: Cli) -> Result<bool> {
                 println!("Connected '{}' [{}]", conn.name, conn.mode.as_str());
                 println!("  library: {}/{}  ({})", lib.site, lib.name, server.as_str().trim_end_matches('/'));
                 println!("  folder:  {}", conn.local_path.display());
+                if let Some(old) = &done.old_opened_folder {
+                    println!("  Files you opened from ShareCraft links are still in {} and are no longer kept in step.", old.display());
+                }
                 if lib.read_only {
                     println!("  This library is read-only: changes made here are kept and never sent.");
                 }
@@ -676,6 +725,7 @@ async fn run(cli: Cli) -> Result<bool> {
                 ..Default::default()
             };
             let mut ok = sync_once(&cat, &remotes, &log, &conns, &opts, quiet, can_write).await?;
+            tidy_opened(&home, dry_run, quiet);
             println!("Log: {}", log.path.display());
             if let Some(secs) = every {
                 // ShareCraft is asked once a minute at most (D263).
@@ -688,6 +738,7 @@ async fn run(cli: Cli) -> Result<bool> {
                         _ = tokio::signal::ctrl_c() => break,
                     }
                     ok = sync_once(&cat, &remotes, &log, &conns, &opts, true, can_write).await?;
+                    tidy_opened(&home, dry_run, true);
                 }
             }
             return Ok(ok);
@@ -918,6 +969,7 @@ async fn run(cli: Cli) -> Result<bool> {
             let cat = home.catalog()?;
             let c = cat.connection(&name)?.ok_or_else(|| anyhow!("no connection named '{name}'"))?;
             let mode: Mode = mode.into();
+            home::refuse_mode_change(&c)?;
             if c.mode == Mode::Ingest || mode == Mode::Ingest {
                 bail!("an ingest connection cannot be converted; disconnect and connect again");
             }
@@ -930,6 +982,7 @@ async fn run(cli: Cli) -> Result<bool> {
         Cmd::Disconnect { name } => {
             let cat = home.catalog()?;
             let c = cat.connection(&name)?.ok_or_else(|| anyhow!("no connection named '{name}'"))?;
+            let _guard = home::guard_disconnect(&home, &cat, &c).await?;
             if c.service == Service::ShareCraft {
                 // Never shown in File Explorer by a Microsoft-only feature; tidy up if it was.
                 let _ = drivecraft::explorer::turn_off(&c);
@@ -1043,6 +1096,33 @@ async fn run(cli: Cli) -> Result<bool> {
             }
             for b in list {
                 println!("{}  {}  {}/{}  ({}, deleted by {})", b.id, b.deleted_at, b.from, b.name, human_bytes(b.size), b.deleted_by);
+            }
+        }
+        Cmd::Opened { remove } => {
+            if let Some(path) = remove {
+                let gone = drivecraft::opener::remove_opened(&home, &path).await?;
+                println!("Removed {}", gone.display());
+            } else {
+                let files = drivecraft::opener::list_opened(&home)?;
+                if files.is_empty() {
+                    println!("No opened files.");
+                }
+                let now = drivecraft::problems::unix_now();
+                for f in files {
+                    let days = ((now - f.opened_at).max(0)) / 86_400;
+                    let note = if f.unsent { ", unsent changes" } else { "" };
+                    println!("{}  (opened {days} days ago{note})", f.path.display());
+                }
+            }
+        }
+        Cmd::OpenLink { link, no_launch } => {
+            let parsed = drivecraft::openlink::parse(&link).map_err(|e| anyhow!("{e}"))?;
+            let opened = drivecraft::opener::open_link(&home, &parsed, drivecraft::problems::unix_now()).await.map_err(|e| anyhow!("{e}"))?;
+            println!("path: {}", opened.path.display());
+            println!("launch: {}", drivecraft::opener::launch_word(opened.launch));
+            println!("read-only: {}", if opened.read_only { "yes" } else { "no" });
+            if !no_launch {
+                drivecraft::opener::launch(&opened)?;
             }
         }
         Cmd::Doctor => {

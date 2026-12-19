@@ -552,3 +552,18 @@ dialog::backdrop { background: #050c1499; backdrop-filter: blur(7px); -webkit-ba
 #menu-sharecraft { display: flex; flex-direction: column; }
 #menu-sharecraft > button { text-align: left; padding: .55rem .7rem; border-radius: 9px; }
 #menu-sharecraft > button:hover { background: var(--bed-2); }
+
+/* Opened from ShareCraft: files kept from "Open in desktop" links */
+.opened { flex: none; margin: .5rem 0 .3rem; border-top: 1px solid var(--line); padding-top: .4rem; max-height: 36%; display: flex; flex-direction: column; min-height: 0; }
+.opened-head { display: flex; align-items: center; gap: .6rem; padding: .5rem .7rem; font-weight: 650; font-size: .9rem; }
+.opened-head .count { margin-left: auto; color: var(--muted); font-weight: 500; font-size: .84rem; }
+.opened-list { list-style: none; margin: 0; padding: 0; overflow: auto; }
+.opened-item { display: flex; flex-direction: column; gap: .1rem; padding: .4rem .7rem; font-size: .88rem; min-width: 0; }
+.opened-item:nth-child(even) { background: var(--field); }
+.opened-top { display: flex; align-items: center; gap: .4rem; min-width: 0; }
+.opened-name { flex: 1 1 auto; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.opened-where { color: var(--muted); font-size: .78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.opened-remove { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 1.6rem; height: 1.6rem; padding: 0; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; }
+.opened-remove:hover:not(:disabled) { border-color: var(--line); color: inherit; }
+.opened-remove:disabled { opacity: .4; cursor: not-allowed; }
+.opened-remove .ic { width: 1rem; height: 1rem; }

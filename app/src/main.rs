@@ -37,6 +37,12 @@ struct Shared {
     sync_link: std::sync::Mutex<Option<String>>,
     /// A file whose library details File Explorer asked to see.
     details_for: std::sync::Mutex<Option<String>>,
+    /// A drivecraft: link for a server DriveCraft is not signed in to, waiting for the person's answer.
+    pending_open: std::sync::Mutex<drivecraft::openflow::Pending>,
+    /// One open at a time, and a flood of links held back.
+    opens: std::sync::Mutex<drivecraft::openflow::Throttle>,
+    /// Servers the person declined to sign in to during this run: not asked again.
+    declined: std::sync::Mutex<drivecraft::openflow::Declined>,
 }
 
 const DETAILS_ARG: &str = "--details";
@@ -92,6 +98,8 @@ struct ConnView {
     service: &'static str,
     /// A read-only ShareCraft library: changes here are kept and never sent.
     read_only: bool,
+    /// Only keeps files opened from ShareCraft links: no mode of its own.
+    opened_only: bool,
     folder: String,
     folder_exists: bool,
     library_url: String,
@@ -190,6 +198,7 @@ fn conn_view(
         mode: c.mode.as_str().to_string(),
         service: c.service.as_str(),
         read_only: c.read_only,
+        opened_only: c.opened_only,
         folder: c.local_path.display().to_string(),
         folder_exists: c.local_path.exists(),
         library_url: c.web_url.clone(),
@@ -720,6 +729,233 @@ async fn pass_on_sync_link(url: String) -> Result<(), String> {
     local(move || async move { drivecraft::takeover::pass_on(&sync_button_backup(&Home::locate()?), &url) }).await
 }
 
+/// A `drivecraft:` link among a program's arguments, if a web page started it with one.
+fn open_link_arg(args: &[String]) -> Option<String> {
+    match drivecraft::openflow::plan(args) {
+        drivecraft::openflow::Plan::Link(l) => Some(l),
+        drivecraft::openflow::Plan::Normal => None,
+    }
+}
+
+/// A line in the run log for a link that was dropped or failed quietly.
+fn open_log(text: &str) {
+    if let Ok(home) = Home::locate() {
+        if let Ok(log) = RunLog::open(&home.dir) {
+            log.line(text);
+        }
+    }
+}
+
+/// A token for one waiting question. Not secret: it only ties a yes to the link shown.
+fn open_token() -> String {
+    use std::sync::atomic::AtomicU64;
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{nanos:x}-{:x}", N.fetch_add(1, Ordering::Relaxed))
+}
+
+/// A web page's "Open in desktop" was pressed. Floods are dropped quietly: one open runs
+/// at a time, a repeat of the same link within 5 s is ignored, and a bad link is told to
+/// the person at most once in 5 s.
+fn open_pressed(app: &AppHandle, arg: String) {
+    let now = drivecraft::problems::unix_now();
+    match drivecraft::openlink::parse(&arg) {
+        Ok(link) => {
+            if !app.state::<Shared>().opens.lock().unwrap().start(&arg, now) {
+                open_log("dropped a drivecraft: link: another one is being opened or it was just opened");
+                return;
+            }
+            let what = link.display_name().unwrap_or("a file").to_string();
+            tell(app, "Open from ShareCraft", &format!("Opening {what} from {}\u{2026}", drivecraft::openlink::origin_of(&link.server)), false);
+            let app = app.clone();
+            tauri::async_runtime::spawn(open_run(app, arg, link, false));
+        }
+        Err(e) => {
+            if app.state::<Shared>().opens.lock().unwrap().bad_may_notify(now) {
+                show_window(app);
+                tell(app, "Open from ShareCraft", &e.to_string(), false);
+            } else {
+                open_log("dropped a bad drivecraft: link (told the person a moment ago)");
+            }
+        }
+    }
+}
+
+/// Bring the file down and open it. Not signed in to the server: ask the person first,
+/// and fetch nothing. `open_link` waits for a running sync by itself (it takes the sync
+/// lock with a wait), so neither that lock nor `Shared.gate` is held here: `run_sync` holds
+/// the gate for a whole sync, which would keep a click waiting for minutes.
+/// The caller has marked this open as running; it is finished here.
+async fn open_run(app: AppHandle, arg: String, link: drivecraft::openlink::OpenLink, after_sign_in: bool) {
+    let done = local(move || async move {
+        let home = Home::locate()?;
+        match drivecraft::opener::open_link(&home, &link, drivecraft::problems::unix_now()).await {
+            Ok(opened) => {
+                drivecraft::opener::launch(&opened)?;
+                Ok(Ok(opened))
+            }
+            Err(drivecraft::opener::OpenError::NotSignedIn { server }) => Ok(Err(server)),
+            Err(e) => Err(anyhow!("{e}")),
+        }
+    })
+    .await;
+    app.state::<Shared>().opens.lock().unwrap().finish();
+    match done {
+        Ok(Ok(opened)) => {
+            if opened.launch == drivecraft::apptable::Launch::Reveal {
+                tell(
+                    &app,
+                    "Open from ShareCraft",
+                    &format!("{} was not opened because it could run a program. It is shown in File Explorer.", opened.name),
+                    false,
+                );
+            }
+            let _ = app.emit("opened-changed", ());
+        }
+        Ok(Err(server)) if !after_sign_in => {
+            if app.state::<Shared>().declined.lock().unwrap().knows(&drivecraft::openlink::origin_of(&server)) {
+                open_log(&format!("dropped a drivecraft: link for {}: sign-in was declined earlier", drivecraft::openlink::origin_of(&server)));
+                return;
+            }
+            // The first waiting link stays; a later one is dropped, not queued over it.
+            let kept = app.state::<Shared>().pending_open.lock().unwrap().offer(arg, open_token());
+            if kept {
+                show_window(&app);
+                let _ = app.emit("open-link-sign-in", ());
+            } else {
+                open_log(&format!("dropped a drivecraft: link for {}: another link is waiting for an answer", drivecraft::openlink::origin_of(&server)));
+            }
+        }
+        Ok(Err(server)) => tell(&app, "Open from ShareCraft", &format!("DriveCraft is still not signed in to {}.", drivecraft::openlink::origin_of(&server)), false),
+        Err(e) => {
+            show_window(&app);
+            tell(&app, "Open from ShareCraft", &e, false);
+        }
+    }
+}
+
+#[derive(Serialize, Clone)]
+struct OpenQuestion {
+    /// The server as parsed: scheme, punycode host, port.
+    origin: String,
+    /// Ties the answer to this link.
+    token: String,
+}
+
+/// The waiting link's server, so the window can ask about it (and a window that opened
+/// after the link arrived still can).
+#[tauri::command]
+fn open_link_question(app: AppHandle) -> Option<OpenQuestion> {
+    let shared = app.state::<Shared>();
+    let pending = shared.pending_open.lock().unwrap();
+    let (arg, token) = pending.waiting()?;
+    let link = drivecraft::openlink::parse(arg).ok()?;
+    Some(OpenQuestion { origin: drivecraft::openlink::origin_of(&link.server), token: token.to_string() })
+}
+
+/// The person said yes to the question that carried `token`: sign in to that link's
+/// server (its own Allow page opens in the browser), then open the file. Any other
+/// token is refused.
+#[tauri::command]
+async fn open_link_sign_in(app: AppHandle, token: String) -> Result<(), String> {
+    let arg = app.state::<Shared>().pending_open.lock().unwrap().take(&token).ok_or("That question is no longer waiting.")?;
+    let link = drivecraft::openlink::parse(&arg).map_err(|e| e.to_string())?;
+    let server = link.server.clone();
+    local(move || async move {
+        let home = Home::locate()?;
+        let signed = drivecraft::sharecraft_auth::sign_in(&server, &sysinfo::computer_name(), |page| {
+            let _ = open::that(page);
+        })
+        .await?;
+        drivecraft::sharecraft_auth::save(&home.sharecraft_store(), &signed)?;
+        if let Ok(log) = RunLog::open(&home.dir) {
+            log.line(&format!("signed in to ShareCraft at {}", signed.server));
+        }
+        Ok(())
+    })
+    .await?;
+    let _ = app.emit("sign-ins-changed", ());
+    if app.state::<Shared>().opens.lock().unwrap().resume() {
+        open_run(app, arg, link, true).await;
+    } else {
+        open_log("signed in, but another link is being opened; the file was not opened");
+    }
+    Ok(())
+}
+
+/// The person said no to the question that carried `token`.
+#[tauri::command]
+fn open_link_declined(app: AppHandle, token: String) {
+    let arg = app.state::<Shared>().pending_open.lock().unwrap().take(&token);
+    if let Some(link) = arg.and_then(|a| drivecraft::openlink::parse(&a).ok()) {
+        let origin = drivecraft::openlink::origin_of(&link.server);
+        open_log(&format!("sign-in to {origin} declined; not asking again until DriveCraft is restarted"));
+        app.state::<Shared>().declined.lock().unwrap().remember(&origin);
+    }
+}
+/// `host · library · folder` for a file below `<opened files>\<host>\<site>\<library>`.
+fn opened_place(library_dir: &std::path::Path, file: &std::path::Path) -> String {
+    let comp = |p: Option<&std::path::Path>| p.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
+    let library = comp(Some(library_dir));
+    let host = comp(library_dir.parent().and_then(|p| p.parent()));
+    let below: Vec<String> = file
+        .parent()
+        .and_then(|p| p.strip_prefix(library_dir).ok())
+        .map(|r| r.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect())
+        .unwrap_or_default();
+    let mut parts: Vec<String> = host.into_iter().chain(library).collect();
+    if !below.is_empty() {
+        parts.push(below.join("/"));
+    }
+    parts.join(" \u{b7} ")
+}
+
+#[derive(Serialize)]
+struct OpenedView {
+    name: String,
+    folder: String,
+    path: String,
+    /// Short: server host, library, folder below the library. The full path is in path.
+    #[serde(rename = "where")]
+    place: String,
+    unsent: bool,
+    opened_at: i64,
+}
+
+/// The files kept from ShareCraft links ("Opened from ShareCraft").
+#[tauri::command]
+async fn list_opened_files() -> Result<Vec<OpenedView>, String> {
+    local(|| async {
+        let home = Home::locate()?;
+        let cat = home.catalog()?;
+        let mut out: Vec<OpenedView> = drivecraft::opener::list_opened(&home)?
+            .into_iter()
+            .filter(|f| !f.path.as_os_str().is_empty())
+            .map(|f| OpenedView {
+                name: f.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                folder: f.path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+                place: cat.connection_by_id(f.conn_id).map(|c| opened_place(&c.local_path, &f.path)).unwrap_or_default(),
+                path: f.path.display().to_string(),
+                unsent: f.unsent,
+                opened_at: f.opened_at,
+            })
+            .collect();
+        out.sort_by(|a, b| b.opened_at.cmp(&a.opened_at));
+        Ok(out)
+    })
+    .await
+}
+
+/// Remove one kept file from this computer (refused while it has changes not sent yet).
+#[tauri::command]
+async fn remove_opened_file(path: String) -> Result<(), String> {
+    local(move || async move {
+        let home = Home::locate()?;
+        drivecraft::opener::remove_opened(&home, std::path::Path::new(&path)).await?;
+        Ok(())
+    })
+    .await
+}
 /// A Sync link among a program's arguments, if the browser started it with one.
 fn sync_link_arg(args: &[String]) -> Option<String> {
     args.iter().skip(1).find(|a| drivecraft::synclink::is_sync_link(a)).cloned()
@@ -957,14 +1193,23 @@ async fn sharecraft_libraries(server: String) -> Result<Vec<drivecraft::sharecra
     .await
 }
 
-/// Forget this computer's key for one ShareCraft server. The server's Computers page
-/// is where the key itself is ended.
+/// Sign out of one ShareCraft server: ask it to remove this computer's key (one try, 5 s),
+/// then forget the key here whatever it answers. Gives back a warning when the server could
+/// not be told, so the person knows the Computers page may still list this computer.
 #[tauri::command]
-async fn sharecraft_sign_out(server: String) -> Result<(), String> {
+async fn sharecraft_sign_out(server: String) -> Result<Option<String>, String> {
     local(move || async move {
         let home = Home::locate()?;
         let server = home.resolve_sharecraft(&server)?;
-        drivecraft::sharecraft_auth::forget(&home.sharecraft_store(), &server)
+        Ok(match drivecraft::sharecraft_auth::sign_out(&home.sharecraft_store(), &server).await? {
+            drivecraft::sharecraft_auth::KeyRemoval::Removed => None,
+            drivecraft::sharecraft_auth::KeyRemoval::Cleared => Some(
+                "The saved ShareCraft sign-ins could not be read, so all ShareCraft sign-ins on this computer were cleared. This computer may still be listed in ShareCraft's Computers page.".to_string(),
+            ),
+            drivecraft::sharecraft_auth::KeyRemoval::Kept(why) => Some(format!(
+                "Signed out here, but ShareCraft could not be told ({why}). This computer may still be listed in ShareCraft's Computers page."
+            )),
+        })
     })
     .await
 }
@@ -1015,6 +1260,9 @@ async fn connect(
                     done.connection.name
                 ));
             }
+            if let (Ok(log), Some(old)) = (RunLog::open(&home.dir), &done.old_opened_folder) {
+                log.line(&format!("files opened from links stay in {} and are no longer kept in step", old.display()));
+            }
             return Ok(done.connection.name);
         }
         let done = home::connect_library(
@@ -1038,6 +1286,7 @@ async fn set_mode(name: String, mode: String) -> Result<(), String> {
     local(move || async move {
         let cat = Home::locate()?.catalog()?;
         let c = cat.connection(&name)?.ok_or_else(|| anyhow!("no connection named '{name}'"))?;
+        home::refuse_mode_change(&c)?;
         let mode = Mode::parse(&mode).ok_or_else(|| anyhow!("unknown mode"))?;
         if c.mode == Mode::Ingest || mode == Mode::Ingest {
             if c.service == Service::ShareCraft {
@@ -1057,8 +1306,10 @@ async fn disconnect(app: AppHandle, name: String) -> Result<(), String> {
     let _turn = shared.gate.lock().await;
     shared.links.lock().unwrap().clear();
     let done = local(move || async move {
-        let cat = Home::locate()?.catalog()?;
+        let home = Home::locate()?;
+        let cat = home.catalog()?;
         let c = cat.connection(&name)?.ok_or_else(|| anyhow!("no connection named '{name}'"))?;
+        let _guard = home::guard_disconnect(&home, &cat, &c).await?;
         // The folder goes back to being an ordinary one in File Explorer.
         drivecraft::explorer::turn_off(&c)?;
         cat.remove_connection(c.id)?;
@@ -1382,6 +1633,20 @@ async fn run_sync(app: AppHandle, name: String, opts: Options) -> Finished {
         for line in &details {
             log.line(line);
         }
+        if !dry_run {
+            // Opened files nobody has touched for 30 days are tidied away, under the lock held here.
+            match drivecraft::opener::tidy(&home, drivecraft::problems::unix_now()) {
+                Ok((gone, warnings)) => {
+                    for p in gone {
+                        log.line(&format!("tidied away opened file {}", p.display()));
+                    }
+                    for w in warnings {
+                        log.line(&w);
+                    }
+                }
+                Err(e) => log.line(&format!("warning: could not tidy opened files: {e:#}")),
+            }
+        }
         Ok((report, throttled, details))
         };
         let outcome = work.await;
@@ -1627,6 +1892,7 @@ fn leave_as_found() {
         };
         let written = drivecraft::left_on::write(&home.dir, &left);
         let _ = drivecraft::takeover::give_back(&backup);
+        let _ = drivecraft::linkreg::unregister_if_ours(drivecraft::linkreg::APP_ROOT, &exe);
         for c in &conns {
             let _ = drivecraft::explorer::turn_off(c);
         }
@@ -1705,13 +1971,18 @@ async fn put_back_left_on(app: AppHandle) {
 }
 
 fn main() {
-    if std::env::args().any(|a| a == LEAVE_ARG) {
+    // A link ignores every other argument, so it can never add an option such as the cleanup.
+    let args: Vec<String> = std::env::args().collect();
+    if drivecraft::openflow::plan(&args) == drivecraft::openflow::Plan::Normal && args.iter().any(|a| a == LEAVE_ARG) {
         leave_as_found();
         return;
     }
     tauri::Builder::default()
         // A second copy hands over to the one already running and exits.
         .plugin(tauri_plugin_single_instance::init(|app, args, _dir| {
+            if let Some(link) = open_link_arg(&args) {
+                return open_pressed(app, link);
+            }
             if let Some(url) = sync_link_arg(&args) {
                 return sync_pressed(app, url);
             }
@@ -1740,6 +2011,9 @@ fn main() {
             links: Default::default(),
             sync_link: Default::default(),
             details_for: Default::default(),
+            pending_open: Default::default(),
+            opens: Default::default(),
+            declined: Default::default(),
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
@@ -1753,6 +2027,11 @@ fn main() {
             check_library,
             sharecraft_libraries,
             sharecraft_sign_out,
+            open_link_question,
+            open_link_sign_in,
+            open_link_declined,
+            list_opened_files,
+            remove_opened_file,
             connect,
             set_mode,
             disconnect,
@@ -1838,13 +2117,17 @@ fn main() {
                     // If DriveCraft has the Sync button, keep it pointing at this program.
                     if let Ok(exe) = std::env::current_exe() {
                         let _ = drivecraft::takeover::refresh(&exe);
+                        // Let a ShareCraft page's "Open in desktop" reach this program.
+                        let _ = drivecraft::linkreg::register(&exe, drivecraft::linkreg::APP_ROOT);
                     }
                 });
             }
             // Started by Windows at sign-in, or by File Explorer's right-click menu:
             // stay in the tray. Otherwise show the window.
             let args: Vec<String> = std::env::args().collect();
-            if let Some(url) = sync_link_arg(&args) {
+            if let Some(link) = open_link_arg(&args) {
+                open_pressed(app.handle(), link);
+            } else if let Some(url) = sync_link_arg(&args) {
                 sync_pressed(app.handle(), url);
             } else if let Some(file) = details_arg(&args) {
                 details_asked(app.handle(), file);

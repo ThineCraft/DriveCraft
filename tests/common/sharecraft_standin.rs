@@ -63,6 +63,7 @@ struct St {
     floor: u64,
     epoch: u64,
     revoked: bool,
+    key_delete_delay: Option<std::time::Duration>,
     revoke_on_content: bool,
     faults: Vec<Fault>,
     requests: Vec<String>,
@@ -267,7 +268,8 @@ fn handle(st: &mut St, req: &Request) -> ResponseTemplate {
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let is_write = matches!(req.method.as_str(), "POST" | "PATCH" | "DELETE")
         && !path.ends_with("/permissions")
-        && !path.contains("/runs/");
+        && !path.contains("/runs/")
+        && !path.ends_with("/keys/current");
 
     if !matches!(path.as_str(), "/api/sync/v1/server" | "/api/sync/v1/keys" | "/connect-device") {
         let ok = !st.revoked && header(req, "authorization").as_deref() == Some(&format!("Bearer {KEY}"));
@@ -339,6 +341,16 @@ fn handle(st: &mut St, req: &Request) -> ResponseTemplate {
                 return err(400, "invalid_code");
             }
             jr(200, json!({"key": KEY, "id": "key-1"}))
+        }
+        // A computer signing out removes its own key: after this every call with it is 401,
+        // and so is a second call. Works while sync is off.
+        ("DELETE", ["api", "sync", "v1", "keys", "current"]) => {
+            st.revoked = true;
+            let r = ResponseTemplate::new(204);
+            match st.key_delete_delay {
+                Some(d) => r.set_delay(d),
+                None => r,
+            }
         }
         ("GET", ["api", "sync", "v1", "me"]) => {
             jr(200, json!({"id": "u1", "name": "Tester", "email": "t@example.com", "groups": [{"id": "g1", "name": "Team"}]}))
@@ -483,9 +495,6 @@ fn handle(st: &mut St, req: &Request) -> ResponseTemplate {
         ("POST", ["api", "uploads"]) => {
             st.upload_starts.push(body.clone());
             let size = body["size"].as_u64().unwrap_or(0) as usize;
-            if size == 0 {
-                return err(400, "bad_request");
-            }
             let doc = body["doc"].as_str().map(String::from);
             if let Some(d) = &doc {
                 let Some(n) = st.open(d) else { return err(404, "not_found") };
@@ -676,6 +685,7 @@ impl FakeShareCraft {
             floor: 0,
             epoch: 1,
             revoked: false,
+            key_delete_delay: None,
             revoke_on_content: false,
             faults: vec![],
             requests: vec![],
@@ -786,6 +796,14 @@ impl FakeShareCraft {
         self.with(|st| st.touch(LIBRARY, Kind::Relist))
     }
 
+    /// The server asks for this folder to be listed again, as it does for the root.
+    pub fn relist_folder(&self, path: &str) {
+        self.with(|st| {
+            let id = st.resolve(path).expect("folder");
+            st.touch(&id, Kind::Relist)
+        })
+    }
+
     pub fn set_live(&self, path: &str, live: bool) {
         self.with(|st| {
             let id = st.resolve(path).expect("item");
@@ -839,6 +857,11 @@ impl FakeShareCraft {
     /// The device names the Allow page was asked about.
     pub fn devices(&self) -> Vec<String> {
         self.with(|st| st.devices.clone())
+    }
+
+    /// Answers DELETE keys/current only after this long.
+    pub fn delay_key_removal(&self, d: std::time::Duration) {
+        self.with(|st| st.key_delete_delay = Some(d))
     }
 
     pub fn revoke_key(&self) {

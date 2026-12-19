@@ -145,6 +145,10 @@
       </label>
       <nav id="conn-list" class="conn-list" aria-label="Connected libraries"></nav>
       <p class="muted small conn-none" id="conn-none" hidden>No library matches.</p>
+      <section class="opened" id="opened-box" aria-label="Opened from ShareCraft" hidden>
+        <div class="opened-head"><svg class="ic"><use href="#i-cloud"/></svg><span>Opened from ShareCraft</span><span class="count" id="opened-count"></span></div>
+        <ul class="opened-list" id="opened-list"></ul>
+      </section>
       <button class="add" id="add-button"><svg class="ic"><use href="#i-plus"/></svg><span>Connect a library</span></button>
 
       <button class="add settings-link" id="app-settings-open"><svg class="ic"><use href="#i-gear"/></svg><span>Settings</span><span class="dot warn" id="app-settings-dot" hidden title="Something in Settings is worth a look"></span></button>

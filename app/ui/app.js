@@ -209,6 +209,7 @@ async function refresh() {
   if (!state.microsoft_signed_in) identity = null;
   if (!state.signed_in) addingService = false;
   render();
+  loadOpened();
 }
 
 function current() {
@@ -252,6 +253,55 @@ function render() {
   renderDetail();
 }
 
+// Opened from ShareCraft: files kept on this computer from "Open in desktop" links.
+async function loadOpened() {
+  let files;
+  try { files = await invoke("list_opened_files"); } catch { return; }
+  $("opened-box").hidden = files.length === 0;
+  $("opened-count").textContent = String(files.length);
+  $("opened-list").replaceChildren(...files.map((f) => {
+    const why = f.unsent ? "This file has changes that are not sent to ShareCraft yet, so it cannot be removed." : "Remove from this PC";
+    const remove = el("button", {
+      class: "opened-remove", type: "button", title: why, "aria-label": why,
+      onclick: async () => {
+        try { await invoke("remove_opened_file", { path: f.path }); } catch (e) { toast(e); }
+        loadOpened();
+      },
+    });
+    remove.innerHTML = '<svg class="ic"><use href="#i-bin"/></svg>';
+    if (f.unsent) remove.disabled = true;
+    return el("li", { class: "opened-item", title: f.path },
+      el("div", { class: "opened-top" }, el("span", { class: "opened-name", title: f.name, text: f.name }), remove),
+      el("div", { class: "opened-where", text: f.unsent ? `${f.where} \u00b7 not sent yet` : f.where }));
+  }));
+}
+listen("opened-changed", () => loadOpened());
+
+// A web page asked to open a file from a server DriveCraft is not signed in to. Nothing has
+// been sent to it: the person sees the address (never the link's own text) and decides.
+// The answer carries the token of the question shown, so it applies to that link only.
+let askingOpen = false;
+async function askAboutOpenLink() {
+  if (askingOpen) return;
+  let q;
+  try { q = await invoke("open_link_question"); } catch { return; }
+  if (!q) return;
+  askingOpen = true;
+  const ok = await confirmBox(
+    `Sign in to ${q.origin} to open this file?`,
+    "DriveCraft is not signed in to this server yet. If you trust it, DriveCraft opens its sign-in page in your browser, then opens the file. Nothing is sent to the server unless you say yes.",
+    "Sign in and open"
+  );
+  askingOpen = false;
+  if (!ok) invoke("open_link_declined", { token: q.token }).catch(() => {});
+  else {
+    try { await invoke("open_link_sign_in", { token: q.token }); } catch (e) { toast(e); }
+    await refresh();
+  }
+  // Ask again only if a link is still waiting.
+  askAboutOpenLink();
+}
+listen("open-link-sign-in", () => askAboutOpenLink());
 function renderAccount() {
   if (!state) return;
   const ms = state.microsoft_signed_in;
@@ -284,11 +334,14 @@ async function signOutShareCraft(s) {
   closePops();
   const ok = await confirmBox(
     `Sign out of ${serverHost(s.server)}?`,
-    "Libraries from this server stop synchronizing until you sign in again. The files here and in the libraries are left exactly as they are. To end this computer's access on the server too, remove it from your Computers page in ShareCraft.",
+    "Libraries from this server stop synchronizing until you sign in again. The files here and in the libraries are left exactly as they are. This computer's key is removed in ShareCraft too.",
     "Sign out"
   );
   if (!ok) return;
-  try { await invoke("sharecraft_sign_out", { server: s.server }); } catch (e) { toast(e); }
+  try {
+    const warning = await invoke("sharecraft_sign_out", { server: s.server });
+    if (warning) toast(warning);
+  } catch (e) { toast(e); }
   await refresh();
 }
 
@@ -416,7 +469,9 @@ function renderList() {
         el("span", { class: `dot ${dotClass(c)}`, "aria-hidden": "true" }),
         el("span", { class: "title", text: c.name }),
         // In a long list the mode is a letter, so the name gets the room.
-        el("span", { class: `badge ${c.mode}`, text: many ? c.mode[0].toUpperCase() : c.mode })
+        c.opened_only
+          ? el("span", { class: "badge", text: many ? "O" : "Opened files", title: "Files opened from ShareCraft links" })
+          : el("span", { class: `badge ${c.mode}`, text: many ? c.mode[0].toUpperCase() : c.mode })
       );
     })
   );
@@ -478,22 +533,27 @@ function renderDetail() {
     `${co.total.toLocaleString()} ${co.total === 1 ? "file is" : "files are"} checked out` +
     (co.mine ? ` \u00b7 ${co.mine === co.total ? (co.total === 1 ? "by you" : "all by you") : `${co.mine.toLocaleString()} by you`}` : "");
 
-  const fixed = c.mode === "ingest";
+  const ingest = c.mode === "ingest";
+  // A library that only keeps opened files has no mode to choose.
+  const fixed = ingest || !!c.opened_only;
   $("mode-seg").hidden = fixed;
   $("mode-fixed").hidden = !fixed;
+  $("mode-fixed").textContent = c.opened_only ? "Opened files" : "Ingest";
   for (const b of $("mode-seg").children) {
     b.setAttribute("aria-checked", String(b.dataset.mode === c.mode));
     b.disabled = busy;
     // A read-only library cannot be switched to two-way.
     if (b.dataset.mode === "sync") b.hidden = readOnlyShare(c);
   }
-  $("mode-help").textContent = mode.help;
+  $("mode-help").textContent = c.opened_only
+    ? "Only the files you opened from ShareCraft links are kept here. Connect the library to keep all of it in step."
+    : mode.help;
   $("explorer-box").hidden = fixed || !state.is_windows;
   $("explorer-on").checked = !!c.explorer;
   $("explorer-on").disabled = busy || explorerBusy;
   $("explorer-more").hidden = !c.explorer;
   if (document.activeElement !== $("explorer-name")) $("explorer-name").value = c.explorer ? c.explorer.name : c.name;
-  $("update-wrap").hidden = !fixed;
+  $("update-wrap").hidden = !ingest;
 
   const scanned = c.first_scan !== "not started";
   const [size, unit] = humanBytes(c.remote_bytes);
@@ -2302,4 +2362,4 @@ listen("sync-finished", (ev) => {
 window.addEventListener("focus", () => { if (state && !busyName) refresh(); });
 setInterval(() => { if (state && !$("view-main").hidden && !busyName) renderDetail(); }, 30000);
 
-refresh();
+refresh().then(() => askAboutOpenLink());

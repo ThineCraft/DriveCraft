@@ -100,13 +100,13 @@ impl Report {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Stat {
-    size: u64,
-    mtime_ns: i64,
-    is_dir: bool,
+pub(crate) struct Stat {
+    pub(crate) size: u64,
+    pub(crate) mtime_ns: i64,
+    pub(crate) is_dir: bool,
 }
 
-fn stat(path: &Path) -> Option<Stat> {
+pub(crate) fn stat(path: &Path) -> Option<Stat> {
     let m = std::fs::metadata(path).ok()?;
     let mtime_ns = m
         .modified()
@@ -132,6 +132,8 @@ fn set_mtime(path: &Path, mtime_ns: i64) -> std::io::Result<()> {
 fn same_content(local: &LocalRow, remote: &RemoteItem) -> bool {
     match (&local.hash, &remote.hash) {
         (Some(a), Some(b)) => a == b,
+        // An empty file has no checksum and no revision on ShareCraft: two empty files are the same.
+        _ if local.size == 0 && remote.size == 0 && remote.hash.is_none() && remote.ctag.is_none() => true,
         _ => local.ctag.is_some() && local.ctag == remote.ctag,
     }
 }
@@ -419,6 +421,20 @@ impl<'a, R: Remote> Engine<'a, R> {
     }
 
     /// Record something that needs the user's attention.
+    /// The new file that is `gone` renamed: the same size and content. None when none is.
+    fn renamed_copy_of(&self, gone: &LocalRow, new_files: &[(String, Stat)]) -> Option<String> {
+        if gone.hash.is_some() {
+            for (rel, _) in new_files.iter().filter(|(_, st)| st.size == gone.size) {
+                if let Ok((_, h)) = hash_file(self.conn.hash_kind, &self.abs(rel)) {
+                    if gone.hash.as_deref() == Some(h.as_str()) {
+                        return Some(rel.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn problem(&mut self, kind: Kind, path: &str, watch: Option<String>, message: impl Into<String>) {
         if self.report.problems.len() == problems::MAX_LISTED {
             (self.log)(&format!(
@@ -499,6 +515,9 @@ impl<'a, R: Remote> Engine<'a, R> {
     }
 
     async fn work(&mut self) -> Result<()> {
+        if self.conn.opened_only && self.conn.mode == Mode::Ingest {
+            bail!("this connection keeps only opened files, so it can never ingest a folder");
+        }
         match self.conn.mode {
             Mode::Ingest => {
                 if self.conn.read_only {
@@ -588,7 +607,7 @@ impl<'a, R: Remote> Engine<'a, R> {
     async fn try_seed(&mut self) -> bool {
         let Some(dir) = self.opts.seed_dir.clone() else { return false };
         let fresh = self.conn.delta_link.is_none() && self.conn.cursor.is_none() && !self.conn.resyncing;
-        if !fresh || self.opts.dry_run {
+        if !fresh || self.opts.dry_run || self.conn.opened_only {
             return false;
         }
         match crate::seed::fetch(self.cat, self.remote, &self.conn, &dir).await {
@@ -864,7 +883,8 @@ impl<'a, R: Remote> Engine<'a, R> {
     /// the chain, so that the file can be placed. An unreadable one leaves the file
     /// unplaced, as for anything inside a part of the library not synchronized.
     async fn fetch_unknown_parents(&mut self) -> Result<()> {
-        if self.opts.dry_run || self.conn.service != Service::ShareCraft {
+        // (An opened-only connection knows its folders already and ignores all others.)
+        if self.opts.dry_run || self.conn.service != Service::ShareCraft || self.conn.opened_only {
             return Ok(());
         }
         let mut tried: HashSet<String> = HashSet::new();
@@ -897,7 +917,7 @@ impl<'a, R: Remote> Engine<'a, R> {
     /// by a role change, say) is found. The listing replaces the bookmark only when it
     /// completes, and only then are the items it lacks judged.
     fn full_relist_if_due(&mut self) -> Result<()> {
-        if self.opts.dry_run || self.conn.service != Service::ShareCraft {
+        if self.opts.dry_run || self.conn.service != Service::ShareCraft || self.conn.opened_only {
             return Ok(());
         }
         if self.conn.delta_link.is_none() || self.conn.cursor.is_some() || self.conn.resyncing {
@@ -920,6 +940,10 @@ impl<'a, R: Remote> Engine<'a, R> {
     /// list each with everything beneath it, and judge what is known there against that.
     /// A listing that fails part-way changes nothing.
     async fn relist_folders(&mut self) -> Result<()> {
+        // Listing a folder would bring in the rest of the library.
+        if self.conn.opened_only {
+            return Ok(());
+        }
         for folder in self.cat.relist_pending(self.id())? {
             // An earlier listing may have covered this one already.
             if !self.cat.remote_get(self.id(), &folder.id)?.is_some_and(|f| f.relist && !f.deleted) {
@@ -1669,6 +1693,32 @@ impl<'a, R: Remote> Engine<'a, R> {
             .into_iter()
             .filter(|l| !seen.contains(&l.id))
             .collect();
+
+        // Only the opened files are kept: whatever else is in the folder is never sent, and
+        // nothing is deleted from the library because it is missing here.
+        if self.conn.opened_only {
+            new_dirs.clear();
+            // An opened file deleted on this computer is no longer kept; it stays in the
+            // library. (Folders above it are not touched.) When a new file has the same content
+            // (a rename), the person is told that this copy is not sent.
+            for l in missing.drain(..).filter(|l| l.kind == ItemKind::File) {
+                if !self.opts.dry_run && !self.abs(&l.rel_path).exists() {
+                    if let Some(copy) = self.renamed_copy_of(&l, &new_files) {
+                        self.problem(
+                            Kind::NotUploaded,
+                            &copy,
+                            None,
+                            format!(
+                                "{} was renamed or saved under another name here. The copy named {copy} is not sent to ShareCraft, and {} is no longer kept in step. Open the file from ShareCraft again to keep working on it.",
+                                l.rel_path, l.rel_path
+                            ),
+                        );
+                    }
+                    self.cat.forget_opened(self.id(), &l.id)?;
+                }
+            }
+            new_files.clear();
+        }
 
         // A file that vanished and one that appeared with the same content is a move.
         let mut moves: Vec<(LocalRow, String, Stat)> = Vec::new();

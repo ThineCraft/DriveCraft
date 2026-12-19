@@ -74,8 +74,14 @@ fn new_run_id() -> String {
     format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
 
-fn client() -> reqwest::Client {
-    crate::net::client_builder()
+/// How long signing out waits for the server: 5 s. `DRIVECRAFT_KEY_REMOVE_TIMEOUT_MS`
+/// shortens it for tests.
+pub fn key_remove_timeout() -> Duration {
+    Duration::from_millis(crate::home::env_ms("DRIVECRAFT_KEY_REMOVE_TIMEOUT_MS", 5_000, 100, 30_000))
+}
+
+fn client(server: &url::Url) -> reqwest::Client {
+    crate::net::client_builder_for(server)
         .connect_timeout(Duration::from_secs(30))
         .read_timeout(Duration::from_secs(120))
         .build()
@@ -195,7 +201,7 @@ const AFTER: &str = "after:";
 impl ShareCraftRemote {
     pub fn new(base: url::Url, key: String) -> Self {
         Self {
-            http: client(),
+            http: client(&base),
             base,
             key,
             pacer: Pacer::new(Instant::now()),
@@ -324,7 +330,7 @@ impl ShareCraftRemote {
         let mut u = base.clone();
         u.set_query(None);
         u.path_segments_mut().map_err(|_| RemoteError::Other("not a web address".into()))?.pop_if_empty().extend(["api", "sync", "v1", "server"]);
-        let resp = client().get(u).header(reqwest::header::USER_AGENT, USER_AGENT).send().await.map_err(RemoteError::other)?;
+        let resp = client(base).get(u).header(reqwest::header::USER_AGENT, USER_AGENT).send().await.map_err(RemoteError::other)?;
         if !resp.status().is_success() {
             let code = resp.status().as_u16();
             return Err(error_for(code, &resp.text().await.unwrap_or_default()));
@@ -381,6 +387,27 @@ impl ShareCraftRemote {
             .await
             .map_err(|f| f.error)?;
         Ok(())
+    }
+
+    /// Signing out: ask the server to remove this computer's own key. One try, five seconds,
+    /// no pacing and no retries; the key works while desktop sync is off. A 401 means the
+    /// key is already gone, which is what was wanted. Nothing here ever shows the key.
+    pub async fn remove_own_key(&self) -> anyhow::Result<()> {
+        let url = self.url(&["api", "sync", "v1", "keys", "current"]);
+        let sent = self
+            .http
+            .delete(url)
+            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .bearer_auth(&self.key)
+            .timeout(key_remove_timeout())
+            .send()
+            .await;
+        match sent {
+            Ok(r) if r.status().is_success() || r.status().as_u16() == 401 => Ok(()),
+            Ok(r) => anyhow::bail!("the server answered {} when asked to remove this computer's key", r.status().as_u16()),
+            Err(e) if e.is_timeout() => anyhow::bail!("the server did not answer in time"),
+            Err(e) => anyhow::bail!("the server could not be reached ({})", e.without_url()),
+        }
     }
 
     // ---- uploads -------------------------------------------------------------
@@ -592,9 +619,6 @@ impl Remote for ShareCraftRemote {
                 .map_err(RemoteError::other)?
                 .map_err(RemoteError::other)?
         };
-        if size == 0 {
-            return Err(RemoteError::Other("ShareCraft cannot take an empty file from DriveCraft".into()));
-        }
         let mut body = json!({"size": size, "sha256": sha});
         if let Some(m) = mtime_ns.and_then(format_time) {
             body["modified"] = Value::String(m);

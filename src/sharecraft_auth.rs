@@ -87,7 +87,7 @@ pub async fn sign_in(server: &url::Url, device: &str, open_browser: impl Fn(&str
         .map_err(|_| anyhow!("Signing in timed out. Run the sign-in again."))??;
     drop(listener);
 
-    let http = crate::net::client_builder().timeout(Duration::from_secs(60)).build()?;
+    let http = crate::net::client_builder_for(server).timeout(Duration::from_secs(60)).build()?;
     let resp = http
         .post(endpoint(server, "keys"))
         .json(&serde_json::json!({ "code": code, "verifier": verifier }))
@@ -270,8 +270,86 @@ pub fn load(store: &Path) -> Result<Vec<ShareCraftSignIn>> {
         .collect()
 }
 
-/// Forgets this computer's key for one server. The server is not told: a device can
-/// only be removed there from the person's Computers page.
+/// What signing out of a server did there.
+#[derive(Debug, PartialEq)]
+pub enum KeyRemoval {
+    /// The server no longer accepts the key (removed now, or already gone).
+    Removed,
+    /// The server could not be told; the computer may still be listed in ShareCraft's Computers page.
+    Kept(String),
+    /// The saved sign-ins could not be read, so every ShareCraft sign-in on this computer was cleared
+    /// and no server could be told.
+    Cleared,
+}
+
+/// Asks the server to remove the key, in its own task (a panic becomes a warning) and with an
+/// outer limit a little above the request's own. The key is only ever in `key`.
+async fn remove_on_server(server: url::Url, key: String) -> KeyRemoval {
+    let outer = crate::sharecraft::key_remove_timeout() + std::time::Duration::from_secs(2);
+    let task = tokio::spawn(async move {
+        tokio::time::timeout(outer, crate::sharecraft::ShareCraftRemote::new(server, key).remove_own_key()).await
+    });
+    match task.await {
+        Ok(Ok(Ok(()))) => KeyRemoval::Removed,
+        Ok(Ok(Err(e))) => KeyRemoval::Kept(format!("{e:#}")),
+        Ok(Err(_)) => KeyRemoval::Kept("the server did not answer in time".into()),
+        Err(_) => KeyRemoval::Kept("something went wrong while asking the server".into()),
+    }
+}
+
+/// Signs out of one server: forgets the key here first, then asks the server to remove it
+/// (one try). The key is never part of the result. A sign-in file that cannot be read is
+/// deleted, which clears every ShareCraft sign-in on this computer.
+pub async fn sign_out(store: &Path, server: &url::Url) -> Result<KeyRemoval> {
+    let all = match read_all(store) {
+        Ok(all) => all,
+        Err(_) => {
+            forget_all(store)?;
+            return Ok(KeyRemoval::Cleared);
+        }
+    };
+    let key = all.iter().find(|x| same(&x.server, server)).map(|x| x.key.clone());
+    forget(store, server)?;
+    Ok(match key {
+        None => KeyRemoval::Removed,
+        Some(key) => remove_on_server(server.clone(), key).await,
+    })
+}
+
+/// What signing out of everything did.
+#[derive(Debug, Default)]
+pub struct SignOutAll {
+    /// Servers that could not be told, with why (the address as saved).
+    pub kept: Vec<(String, String)>,
+    /// The file could not be read and was deleted; no server was told.
+    pub cleared_unreadable: bool,
+}
+
+/// Signs out of every server: deletes the file first, then asks all servers at once.
+pub async fn sign_out_all(store: &Path) -> Result<SignOutAll> {
+    let all = match read_all(store) {
+        Ok(all) => all,
+        Err(_) => {
+            forget_all(store)?;
+            return Ok(SignOutAll { kept: vec![], cleared_unreadable: true });
+        }
+    };
+    forget_all(store)?;
+    let asks = all.into_iter().map(|s| async move {
+        match url::Url::parse(&s.server) {
+            Ok(u) => match remove_on_server(u, s.key).await {
+                KeyRemoval::Kept(why) => Some((s.server, why)),
+                _ => None,
+            },
+            Err(_) => Some((s.server, "the saved address is not valid".to_string())),
+        }
+    });
+    let kept = futures_util::future::join_all(asks).await.into_iter().flatten().collect();
+    Ok(SignOutAll { kept, cleared_unreadable: false })
+}
+
+/// Forgets this computer's key for one server here only. The server is not told; use
+/// [`sign_out`] for that.
 pub fn forget(store: &Path, server: &url::Url) -> Result<()> {
     let mut all = read_all(store)?;
     let before = all.len();
