@@ -87,7 +87,7 @@ pub async fn sign_in(server: &url::Url, device: &str, open_browser: impl Fn(&str
         .map_err(|_| anyhow!("Signing in timed out. Run the sign-in again."))??;
     drop(listener);
 
-    let http = crate::net::client_builder().timeout(Duration::from_secs(60)).build()?;
+    let http = crate::net::client_builder_for(server).timeout(Duration::from_secs(60)).build()?;
     let resp = http
         .post(endpoint(server, "keys"))
         .json(&serde_json::json!({ "code": code, "verifier": verifier }))

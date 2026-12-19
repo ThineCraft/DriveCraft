@@ -93,3 +93,39 @@ pub fn client_builder() -> reqwest::ClientBuilder {
     }
     b
 }
+
+/// Like `client_builder`, for talking to one server. A server on this computer
+/// (localhost, 127.x, ::1) is reached directly: a chosen connection's address can
+/// never reach the loopback, so it is not used for one.
+pub fn client_builder_for(server: &url::Url) -> reqwest::ClientBuilder {
+    if is_loopback(server) {
+        reqwest::Client::builder()
+    } else {
+        client_builder()
+    }
+}
+
+fn is_loopback(server: &url::Url) -> bool {
+    match server.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_servers_skip_the_chosen_connection() {
+        let u = |s: &str| url::Url::parse(s).unwrap();
+        assert!(is_loopback(&u("http://localhost:8800/")));
+        assert!(is_loopback(&u("http://127.0.0.1:8800/")));
+        assert!(is_loopback(&u("http://[::1]:8800/")));
+        assert!(!is_loopback(&u("https://sharecraft.example.org/")));
+        assert!(!is_loopback(&u("https://localhost.example.org/")));
+        assert!(!is_loopback(&u("http://192.168.1.5/")));
+    }
+}

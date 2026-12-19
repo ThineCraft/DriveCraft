@@ -80,8 +80,8 @@ pub fn key_remove_timeout() -> Duration {
     Duration::from_millis(crate::home::env_ms("DRIVECRAFT_KEY_REMOVE_TIMEOUT_MS", 5_000, 100, 30_000))
 }
 
-fn client() -> reqwest::Client {
-    crate::net::client_builder()
+fn client(server: &url::Url) -> reqwest::Client {
+    crate::net::client_builder_for(server)
         .connect_timeout(Duration::from_secs(30))
         .read_timeout(Duration::from_secs(120))
         .build()
@@ -201,7 +201,7 @@ const AFTER: &str = "after:";
 impl ShareCraftRemote {
     pub fn new(base: url::Url, key: String) -> Self {
         Self {
-            http: client(),
+            http: client(&base),
             base,
             key,
             pacer: Pacer::new(Instant::now()),
@@ -330,7 +330,7 @@ impl ShareCraftRemote {
         let mut u = base.clone();
         u.set_query(None);
         u.path_segments_mut().map_err(|_| RemoteError::Other("not a web address".into()))?.pop_if_empty().extend(["api", "sync", "v1", "server"]);
-        let resp = client().get(u).header(reqwest::header::USER_AGENT, USER_AGENT).send().await.map_err(RemoteError::other)?;
+        let resp = client(base).get(u).header(reqwest::header::USER_AGENT, USER_AGENT).send().await.map_err(RemoteError::other)?;
         if !resp.status().is_success() {
             let code = resp.status().as_u16();
             return Err(error_for(code, &resp.text().await.unwrap_or_default()));
