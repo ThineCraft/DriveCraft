@@ -53,6 +53,24 @@
       <p>To build the desktop app as well:</p>
       <pre><code>cargo build --release --workspace</code></pre>
       <p>The desktop app is <code>target\release\drivecraft-app.exe</code>.</p>
+      <p>Since the desktop installer began to carry the four Craft apps, the app's build lists them as files to pack. A local <code>cargo build -p drivecraft-app</code> or <code>tauri build</code> therefore needs empty placeholder files first. In PowerShell, from this folder:</p>
+      <pre><code>New-Item -ItemType Directory -Force app\bundle-apps\licences, target\release | Out-Null
+'gridcraft.exe','wordcraft.exe','pdfcraft.exe','solidcraft.exe' | ForEach-Object { New-Item -ItemType File -Force "app\bundle-apps\$_" | Out-Null }
+if (-not (Test-Path target\release\drivecraft.exe)) { New-Item -ItemType File target\release\drivecraft.exe | Out-Null }</code></pre>
+      <p><code>app\bundle-apps</code> is not kept in git. The last line leaves a real <code>drivecraft.exe</code> alone if you have already built one. An installer made this way holds empty apps; use it only to check the build.</p>
+    </section>
+
+    <section id="desktop-installer">
+      <h2>Building the ThineCraft desktop installer</h2>
+      <p>One installer puts DriveCraft and four Craft desktop apps (GridCraft, WordCraft, PdfCraft and SolidCraft) on a PC. It keeps DriveCraft's product name and identifier, so it upgrades an installed DriveCraft in place.</p>
+      <ul class="banded">
+        <li><strong>The pin file.</strong> <code>bundle/apps.toml</code> lists each app, one <code>[[app]]</code> table each, with these fields: <code>name</code>, <code>repo</code> (the fork on GitHub), <code>commit</code> (the full 40-character SHA), <code>package</code> (the cargo package), <code>exe</code> (the exe's file name, which must match <code>src/apptable.rs</code>), <code>licences</code> (files at the fork's root that ship under <code>licences\&lt;app&gt;\</code>), and the optional <code>build_sha_env</code>, <code>fonts_ref</code> and <code>i18n</code>. The file's own comments describe each one.</li>
+        <li><strong>Updating an app.</strong> Push the change to the fork's <code>desktop-build</code> branch, then change <code>commit</code> for that app in <code>bundle/apps.toml</code> to the new tip. Raise the version in <code>app/tauri.conf.json</code> and <code>app/Cargo.toml</code> too.</li>
+        <li><strong>The check.</strong> <code>cargo test -p drivecraft bundle_manifest</code> checks the shape of the file.</li>
+        <li><strong>The build.</strong> Each app is built from its fork at the pinned commit with <code>cargo build --release --locked -p &lt;package&gt; --features thinecraft-bundle</code>, and its exe is placed beside <code>drivecraft-app.exe</code> in the installer.</li>
+        <li><strong>Starting a release.</strong> It is started by hand, never by a push: in the repository's <strong>Actions</strong> tab choose the release workflow (<code>release.yml</code>, named <strong>Release installer</strong>) and <strong>Run workflow</strong>. Leave the input <code>release</code> off for a test build, which only keeps the installer as a build artifact. Turn it on to also create a draft release.</li>
+        <li><strong>On the PC.</strong> The installer adds <strong>Open with</strong> entries for the file kinds each app reads, and Start-menu shortcuts for the four apps. Uninstalling removes them. It never changes the person's default apps.</li>
+      </ul>
     </section>
 
     <section id="app-registration">
