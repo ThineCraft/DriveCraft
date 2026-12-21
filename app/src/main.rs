@@ -1917,7 +1917,11 @@ fn leave_as_found() {
     let _ = drivecraft::explorer::set_menu(&exe, &[]);
     // The Craft apps listed in "Open with" (only entries that point into this install folder).
     if let Some(dir) = exe.parent() {
-        let _ = drivecraft::openwith::unregister_if_ours(dir, drivecraft::openwith::CLASSES_ROOT);
+        let removed = drivecraft::openwith::unregister_if_ours(dir, drivecraft::openwith::CLASSES_ROOT);
+        drivecraft::openwith::notify_changed();
+        if let (Err(e), Ok(log)) = (&removed, Home::locate().and_then(|h| RunLog::open(&h.dir))) {
+            log.line(&format!("could not take every Craft app out of Open with: {e:#}"));
+        }
     }
     if !name.is_empty() {
         drivecraft::takeover::remove_startup("DriveCraft", &name);
@@ -1987,7 +1991,20 @@ fn main() {
     }
     if drivecraft::openflow::plan(&args) == drivecraft::openflow::Plan::Normal && args.iter().any(|a| a == REGISTER_APPS_ARG) {
         if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf)) {
-            let _ = drivecraft::openwith::register(&dir, drivecraft::openwith::CLASSES_ROOT);
+            let failures = drivecraft::openwith::register(&dir, drivecraft::openwith::CLASSES_ROOT);
+            // Partial or complete, let Explorer refresh "Open with" without a restart.
+            drivecraft::openwith::notify_changed();
+            if let Ok(log) = Home::locate().and_then(|h| RunLog::open(&h.dir)) {
+                if failures.is_empty() {
+                    log.line("added the Craft apps to Open with");
+                } else {
+                    log.line(&format!(
+                        "added the Craft apps to Open with, but {} step(s) failed: {}",
+                        failures.len(),
+                        failures.join("; ")
+                    ));
+                }
+            }
         }
         return;
     }

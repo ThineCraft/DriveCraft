@@ -306,7 +306,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "v${{ steps.installer.outputs.version }}"
-          $notes = "Installer built by GitHub from commit ${{ github.sha }}.`n`nCheck where it came from:`n`n    gh attestation verify ${{ steps.installer.outputs.name }} --repo ${{ github.repository }}`n`nIt is not signed with a Windows code-signing certificate, so Windows will ask before running it."
+          # The four Craft apps inside it, each with the fork commit pinned in bundle/apps.toml.
+          $apps = (python -c "import tomllib; [print('- ' + a['name'] + ' (' + a['repo'] + ') at commit ' + a['commit']) for a in tomllib.load(open('bundle/apps.toml', 'rb'))['app']]") -join "`n"
+          if ($LASTEXITCODE -ne 0 -or -not $apps) { throw "could not read bundle/apps.toml" }
+          $notes = "Installer built by GitHub from DriveCraft commit ${{ github.sha }}, with the Craft apps built from their forks at the commits pinned in bundle/apps.toml:`n`n$apps`n`nCheck where it came from:`n`n    gh attestation verify ${{ steps.installer.outputs.name }} --repo ${{ github.repository }}`n`nIt is not signed with a Windows code-signing certificate, so Windows will ask before running it."
           $files = @("${{ steps.installer.outputs.path }}", "${{ steps.installer.outputs.path }}.sha256")
           $existing = gh release view $tag --json isDraft --jq .isDraft 2>$null
           if ($existing -eq "true") {

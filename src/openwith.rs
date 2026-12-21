@@ -71,15 +71,29 @@ fn points_into(command: &str, install_dir: &Path, app: CraftApp) -> bool {
 
 /// Put the four apps into "Open with", pointing at the exes in `install_dir`.
 /// Safe to run again: the same values are written over themselves.
-pub fn register(install_dir: &Path, root: &str) -> Result<()> {
-    register_with(install_dir, root, &|exe| {
-        imp::machine_key_exists(&format!(r"Software\Classes\Applications\{exe}"))
-    })
+///
+/// One failed write does not stop the rest: an app's own key or one kind's entries are
+/// skipped on error and everything else is still tried. Gives back one line per failure
+/// (empty when all went well), for the caller to log.
+pub fn register(install_dir: &Path, root: &str) -> Vec<String> {
+    register_with(
+        install_dir,
+        root,
+        &|exe| imp::machine_key_exists(&format!(r"Software\Classes\Applications\{exe}")),
+        &imp::set_text,
+    )
 }
 
 /// `register` with the check for a per-machine `Applications\<exe>` (HKLM, read only,
-/// never written) given as `machine_has(exe)`, so tests don't depend on this PC's HKLM.
-fn register_with(install_dir: &Path, root: &str, machine_has: &dyn Fn(&str) -> bool) -> Result<()> {
+/// never written) given as `machine_has(exe)`, so tests don't depend on this PC's HKLM,
+/// and the registry write given as `set(path, name, text)`, so a test can make one fail.
+fn register_with(
+    install_dir: &Path,
+    root: &str,
+    machine_has: &dyn Fn(&str) -> bool,
+    set: &dyn Fn(&str, &str, &str) -> Result<()>,
+) -> Vec<String> {
+    let mut failures = Vec::new();
     for app in ALL {
         let command = open_command(install_dir, app);
         let exe = app.exe_name();
@@ -92,25 +106,37 @@ fn register_with(install_dir: &Path, root: &str, machine_has: &dyn Fn(&str) -> b
                 || imp::get_text(&format!(r"{app_key}\shell\open\command"), "")
                     .is_some_and(|c| points_into(&c, install_dir, app)));
         if own_app_key {
-            imp::set_text(&app_key, "FriendlyAppName", label(app))?;
-            imp::set_text(&format!(r"{app_key}\shell\open\command"), "", &command)?;
+            let wrote = set(&app_key, "FriendlyAppName", label(app))
+                .and_then(|()| set(&format!(r"{app_key}\shell\open\command"), "", &command));
+            if let Err(e) = wrote {
+                failures.push(format!("{}: could not write its program entry: {e:#}", label(app)));
+            }
         }
         for kind in kinds(app) {
             let id = prog_id(app, kind);
             let id_key = format!(r"{root}\{id}");
-            imp::set_text(&id_key, "", &format!("{} .{kind} file", label(app)))?;
-            imp::set_text(&format!(r"{id_key}\shell\open\command"), "", &command)?;
-            imp::set_text(&format!(r"{root}\.{kind}\OpenWithProgids"), &id, "")?;
-            if own_app_key {
-                imp::set_text(
-                    &format!(r"{app_key}\SupportedTypes"),
-                    &format!(".{kind}"),
-                    "",
-                )?;
+            let wrote = set(&id_key, "", &format!("{} .{kind} file", label(app)))
+                .and_then(|()| set(&format!(r"{id_key}\shell\open\command"), "", &command))
+                .and_then(|()| set(&format!(r"{root}\.{kind}\OpenWithProgids"), &id, ""))
+                .and_then(|()| {
+                    if own_app_key {
+                        set(&format!(r"{app_key}\SupportedTypes"), &format!(".{kind}"), "")
+                    } else {
+                        Ok(())
+                    }
+                });
+            if let Err(e) = wrote {
+                failures.push(format!("{} .{kind}: {e:#}", label(app)));
             }
         }
     }
-    Ok(())
+    failures
+}
+
+/// Tell Explorer that file associations changed, so "Open with" refreshes without a
+/// restart. Called by the installer and uninstaller paths only (never by tests).
+pub fn notify_changed() {
+    imp::notify_assoc_changed();
 }
 
 /// Take out only what points into `install_dir`. A ProgId or `Applications\<exe>` that
@@ -168,6 +194,7 @@ mod imp {
     pub fn machine_key_exists(_: &str) -> bool {
         false
     }
+    pub fn notify_assoc_changed() {}
 }
 
 #[cfg(windows)]
@@ -275,6 +302,12 @@ mod imp {
         exists_in(HKEY_CURRENT_USER, path)
     }
 
+    /// `SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, null, null)`.
+    pub fn notify_assoc_changed() {
+        use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+        unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    }
+
     /// Whether a key exists below HKLM (read only; HKLM is never written).
     pub fn machine_key_exists(path: &str) -> bool {
         exists_in(HKEY_LOCAL_MACHINE, path)
@@ -333,8 +366,8 @@ mod tests {
     const DIR: &str = r"C:\Apps\DriveCraft";
 
     /// `register` with no per-machine key anywhere: tests never read the real HKLM.
-    fn register(install_dir: &Path, root: &str) -> Result<()> {
-        register_with(install_dir, root, &|_| false)
+    fn register(install_dir: &Path, root: &str) -> Vec<String> {
+        register_with(install_dir, root, &|_| false, &imp::set_text)
     }
 
     fn text(root: &str, rel: &str, name: &str) -> Option<String> {
@@ -344,7 +377,7 @@ mod tests {
     #[test]
     fn register_writes_prog_ids_and_open_with() {
         let r = TestRoot::new();
-        register(Path::new(DIR), &r.0).unwrap();
+        assert!(register(Path::new(DIR), &r.0).is_empty());
         let cmd = r#""C:\Apps\DriveCraft\gridcraft.exe" -- "%1""#;
         assert_eq!(
             text(&r.0, "ThineCraft.GridCraft.xlsx", "").unwrap(),
@@ -388,7 +421,7 @@ mod tests {
     fn register_never_touches_a_default() {
         let r = TestRoot::new();
         imp::set_text(&format!(r"{}\.xlsx", r.0), "", "Excel.Sheet.12").unwrap();
-        register(Path::new(DIR), &r.0).unwrap();
+        assert!(register(Path::new(DIR), &r.0).is_empty());
         assert_eq!(text(&r.0, ".xlsx", "").unwrap(), "Excel.Sheet.12");
         // A kind with no default stays without one.
         assert!(text(&r.0, ".pdf", "").is_none());
@@ -402,7 +435,7 @@ mod tests {
     #[test]
     fn register_twice_changes_nothing() {
         let r = TestRoot::new();
-        register(Path::new(DIR), &r.0).unwrap();
+        assert!(register(Path::new(DIR), &r.0).is_empty());
         let probe = |r: &str| {
             vec![
                 text(r, "ThineCraft.WordCraft.docx", ""),
@@ -413,7 +446,7 @@ mod tests {
             ]
         };
         let first = probe(&r.0);
-        register(Path::new(DIR), &r.0).unwrap();
+        assert!(register(Path::new(DIR), &r.0).is_empty());
         assert_eq!(probe(&r.0), first);
         assert!(first.iter().all(|v| v.is_some()));
     }
@@ -433,7 +466,7 @@ mod tests {
             r#""C:\O\EXCEL.EXE" "%1""#,
         )
         .unwrap();
-        register(Path::new(DIR), &r.0).unwrap();
+        assert!(register(Path::new(DIR), &r.0).is_empty());
         let removed = unregister_if_ours(Path::new(r"c:\apps\drivecraft"), &r.0).unwrap();
         assert!(removed > 4);
         assert!(text(&r.0, "ThineCraft.GridCraft.xlsx", "").is_none());
@@ -472,7 +505,7 @@ mod tests {
             assert_eq!(text(&r.0, app, "FriendlyAppName").unwrap(), "PdfCraft MSI");
             assert!(text(&r.0, &format!(r"{app}\SupportedTypes"), ".pdf").is_none());
         };
-        register(Path::new(DIR), &r.0).unwrap();
+        assert!(register(Path::new(DIR), &r.0).is_empty());
         check();
         // Still offered through its ProgId.
         assert!(text(&r.0, r".pdf\OpenWithProgids", "ThineCraft.PdfCraft.pdf").is_some());
@@ -491,7 +524,7 @@ mod tests {
             icon,
         )
         .unwrap();
-        register(Path::new(DIR), &r.0).unwrap();
+        assert!(register(Path::new(DIR), &r.0).is_empty());
         let app = r"Applications\pdfcraft.exe";
         assert!(text(&r.0, &format!(r"{app}\shell\open\command"), "").is_none());
         assert!(text(&r.0, app, "FriendlyAppName").is_none());
@@ -515,7 +548,7 @@ mod tests {
             text(&r.0, r"Applications\wordcraft.exe\shell\open\command", "").unwrap(),
             cmd
         );
-        register(Path::new(DIR), &r.0).unwrap();
+        assert!(register(Path::new(DIR), &r.0).is_empty());
         unregister_if_ours(Path::new(DIR), &r.0).unwrap();
         let app = r"Applications\wordcraft.exe";
         assert_eq!(
@@ -549,7 +582,7 @@ mod tests {
         )
         .unwrap();
         let probe = |exe: &str| imp::key_exists(&format!(r"{machine}\{exe}"));
-        register_with(Path::new(DIR), &r.0, &probe).unwrap();
+        assert!(register_with(Path::new(DIR), &r.0, &probe, &imp::set_text).is_empty());
         assert!(text(&r.0, r"Applications\pdfcraft.exe\shell\open\command", "").is_none());
         // Still offered through its ProgId; the other apps get their keys.
         assert!(text(&r.0, r".pdf\OpenWithProgids", "ThineCraft.PdfCraft.pdf").is_some());
@@ -557,9 +590,32 @@ mod tests {
         assert!(text(&r.0, r"Applications\gridcraft.exe\shell\open\command", "").is_some());
     }
     #[test]
+    fn a_failed_write_is_reported_and_the_rest_is_still_registered() {
+        let r = TestRoot::new();
+        // Writes for PdfCraft's program entry and WordCraft's .md kind fail.
+        let set = |path: &str, name: &str, text: &str| -> Result<()> {
+            if path.contains(r"Applications\pdfcraft.exe") || path.contains("ThineCraft.WordCraft.md") {
+                anyhow::bail!("injected failure for {path}");
+            }
+            imp::set_text(path, name, text)
+        };
+        let failures = register_with(Path::new(DIR), &r.0, &|_| false, &set);
+        // WordCraft .md, PdfCraft program entry, and PdfCraft .pdf (its SupportedTypes write).
+        assert_eq!(failures.len(), 3, "{failures:?}");
+        assert!(failures.iter().any(|f| f.starts_with("PdfCraft:")));
+        assert!(failures.iter().any(|f| f.starts_with("WordCraft .md:")));
+        // Everything else went in, including what comes after each failure.
+        assert!(text(&r.0, r"Applications\gridcraft.exe\shell\open\command", "").is_some());
+        assert!(text(&r.0, r".pdf\OpenWithProgids", "ThineCraft.PdfCraft.pdf").is_some());
+        assert!(text(&r.0, r".txt\OpenWithProgids", "ThineCraft.WordCraft.txt").is_some());
+        assert!(text(&r.0, r".md\OpenWithProgids", "ThineCraft.WordCraft.md").is_none());
+        assert!(text(&r.0, r".scdwg\OpenWithProgids", "ThineCraft.SolidCraft.scdwg").is_some());
+    }
+
+    #[test]
     fn unregister_leaves_another_install_alone() {
         let r = TestRoot::new();
-        register(Path::new(r"C:\Other\DriveCraft"), &r.0).unwrap();
+        assert!(register(Path::new(r"C:\Other\DriveCraft"), &r.0).is_empty());
         assert_eq!(unregister_if_ours(Path::new(DIR), &r.0).unwrap(), 0);
         // A folder that only starts the same way is not ours either.
         assert_eq!(
