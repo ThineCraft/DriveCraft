@@ -65,6 +65,7 @@ pub fn launch_for(file_name: &str) -> Launch {
         return Launch::Craft(CraftApp::SolidCraft);
     }
     match last {
+        "sc" | "scprt" | "scasm" => Launch::Craft(CraftApp::SolidCraft),
         "xlsx" => Launch::Craft(CraftApp::GridCraft),
         "docx" => Launch::Craft(CraftApp::WordCraft),
         "pdf" => Launch::Craft(CraftApp::PdfCraft),
@@ -90,6 +91,14 @@ mod tests {
         assert_eq!(launch_for("a.solidcraft.json"), Launch::Craft(CraftApp::SolidCraft));
         assert_eq!(launch_for("A.SolidCraft.JSON"), Launch::Craft(CraftApp::SolidCraft));
         assert_eq!(launch_for("a.json"), Launch::Default);
+    }
+
+    #[test]
+    fn solidcraft_kinds() {
+        for n in ["Bracket.sc", "a.scprt", "a.scasm", "x.solidcraft.json", "A.SC", "a.ScAsm"] {
+            assert_eq!(launch_for(n), Launch::Craft(CraftApp::SolidCraft), "{n}");
+        }
+        assert_eq!(launch_for("a.sc.exe"), Launch::Reveal);
     }
 
     #[test]

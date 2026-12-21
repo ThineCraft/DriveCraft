@@ -106,12 +106,25 @@ pub fn launch_word(l: Launch) -> &'static str {
     }
 }
 
+/// The command line for a Craft app: the file always comes after `--`, so a name that starts
+/// with `-` is a file and never an option. Only SolidCraft has `--read-only` (P9); for the
+/// other apps DriveCraft already refuses their saves for a file the person may only read.
+pub fn launch_args(app: CraftApp, path: &Path, read_only: bool) -> Vec<std::ffi::OsString> {
+    let mut args = Vec::new();
+    if read_only && app == CraftApp::SolidCraft {
+        args.push("--read-only".into());
+    }
+    args.push("--".into());
+    args.push(path.as_os_str().to_os_string());
+    args
+}
+
 /// Starts the app the decision names. Reveal only shows the file in File Explorer.
 pub fn launch(opened: &Opened) -> anyhow::Result<()> {
     match opened.launch {
         Launch::Craft(app) => {
             let exe = apptable::craft_exe(app, &install_dir()).ok_or_else(|| anyhow::anyhow!("{} is not installed", app.exe_name()))?;
-            std::process::Command::new(exe).arg(&opened.path).spawn()?;
+            std::process::Command::new(exe).args(launch_args(app, &opened.path, opened.read_only)).spawn()?;
         }
         Launch::Default => open::that(&opened.path)?,
         Launch::Reveal => reveal(&opened.path)?,
@@ -130,6 +143,39 @@ fn reveal(path: &Path) -> anyhow::Result<()> {
 fn reveal(path: &Path) -> anyhow::Result<()> {
     open::that(path.parent().unwrap_or(path))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod launch_args_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn os(v: &[&str]) -> Vec<OsString> {
+        v.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn read_only_solidcraft_gets_flag_before_separator() {
+        let p = Path::new("C:\\x\\Bracket.sc");
+        assert_eq!(launch_args(CraftApp::SolidCraft, p, true), os(&["--read-only", "--", "C:\\x\\Bracket.sc"]));
+        assert_eq!(launch_args(CraftApp::SolidCraft, p, false), os(&["--", "C:\\x\\Bracket.sc"]));
+    }
+
+    #[test]
+    fn other_apps_never_get_read_only() {
+        let p = Path::new("C:\\x\\a.xlsx");
+        for app in [CraftApp::GridCraft, CraftApp::WordCraft, CraftApp::PdfCraft] {
+            assert_eq!(launch_args(app, p, false), os(&["--", "C:\\x\\a.xlsx"]));
+            assert_eq!(launch_args(app, p, true), os(&["--", "C:\\x\\a.xlsx"]));
+        }
+    }
+
+    #[test]
+    fn dash_leading_path_stays_after_separator() {
+        let p = Path::new("-x.xlsx");
+        assert_eq!(launch_args(CraftApp::GridCraft, p, false), os(&["--", "-x.xlsx"]));
+        assert_eq!(launch_args(CraftApp::SolidCraft, Path::new("--read-only"), true), os(&["--read-only", "--", "--read-only"]));
+    }
 }
 
 fn rel_to_path(base: &Path, rel: &str) -> PathBuf {
