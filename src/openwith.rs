@@ -72,15 +72,25 @@ fn points_into(command: &str, install_dir: &Path, app: CraftApp) -> bool {
 /// Put the four apps into "Open with", pointing at the exes in `install_dir`.
 /// Safe to run again: the same values are written over themselves.
 pub fn register(install_dir: &Path, root: &str) -> Result<()> {
+    register_with(install_dir, root, &|exe| {
+        imp::machine_key_exists(&format!(r"Software\Classes\Applications\{exe}"))
+    })
+}
+
+/// `register` with the check for a per-machine `Applications\<exe>` (HKLM, read only,
+/// never written) given as `machine_has(exe)`, so tests don't depend on this PC's HKLM.
+fn register_with(install_dir: &Path, root: &str, machine_has: &dyn Fn(&str) -> bool) -> Result<()> {
     for app in ALL {
         let command = open_command(install_dir, app);
         let exe = app.exe_name();
         let app_key = format!(r"{root}\Applications\{exe}");
         // The fork's own installer may already own this key: then it is left whole.
-        let existing = imp::get_text(&format!(r"{app_key}\shell\open\command"), "");
-        let own_app_key = existing
-            .as_deref()
-            .is_none_or(|c| points_into(c, install_dir, app));
+        // Ours only if absent everywhere, or readable and pointing into this folder; a key
+        // in any other state (no command, an unreadable one, or a per-machine key) is foreign.
+        let own_app_key = !machine_has(exe)
+            && (!imp::key_exists(&app_key)
+                || imp::get_text(&format!(r"{app_key}\shell\open\command"), "")
+                    .is_some_and(|c| points_into(&c, install_dir, app)));
         if own_app_key {
             imp::set_text(&app_key, "FriendlyAppName", label(app))?;
             imp::set_text(&format!(r"{app_key}\shell\open\command"), "", &command)?;
@@ -152,6 +162,12 @@ mod imp {
     pub fn delete_value(_: &str, _: &str) -> Result<()> {
         Ok(())
     }
+    pub fn key_exists(_: &str) -> bool {
+        false
+    }
+    pub fn machine_key_exists(_: &str) -> bool {
+        false
+    }
 }
 
 #[cfg(windows)]
@@ -159,8 +175,9 @@ mod imp {
     use anyhow::Result;
     use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyW,
-        RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, RRF_NOEXPAND,
+        RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyW, RegDeleteKeyValueW,
+        RegDeleteTreeW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
     };
     use windows::core::PCWSTR;
 
@@ -181,21 +198,38 @@ mod imp {
         }
     }
 
-    /// A text value of a key; `name` empty is the default value.
+    /// A text value of a key (REG_SZ, or REG_EXPAND_SZ left unexpanded, of any length);
+    /// `name` empty is the default value.
     pub fn get_text(path: &str, name: &str) -> Option<String> {
+        let path_w = wide(path);
+        let name_w = wide(name);
+        let value = if name.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR(name_w.as_ptr())
+        };
+        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
         unsafe {
-            let mut data = vec![0u16; 2048];
-            let mut len = (data.len() * 2) as u32;
-            let name_w = wide(name);
+            let mut len = 0u32;
             let got = RegGetValueW(
                 HKEY_CURRENT_USER,
-                PCWSTR(wide(path).as_ptr()),
-                if name.is_empty() {
-                    PCWSTR::null()
-                } else {
-                    PCWSTR(name_w.as_ptr())
-                },
-                RRF_RT_REG_SZ,
+                PCWSTR(path_w.as_ptr()),
+                value,
+                flags,
+                None,
+                None,
+                Some(&mut len),
+            );
+            if got != ERROR_SUCCESS {
+                return None;
+            }
+            let mut data = vec![0u16; len as usize / 2 + 1];
+            let mut len = (data.len() * 2) as u32;
+            let got = RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(path_w.as_ptr()),
+                value,
+                flags,
                 None,
                 Some(data.as_mut_ptr().cast()),
                 Some(&mut len),
@@ -208,6 +242,43 @@ mod imp {
         }
     }
 
+    fn exists_in(hive: HKEY, path: &str) -> bool {
+        unsafe {
+            let mut key = HKEY::default();
+            let got = RegOpenKeyExW(hive, PCWSTR(wide(path).as_ptr()), None, KEY_READ, &mut key);
+            if got == ERROR_SUCCESS {
+                let _ = RegCloseKey(key);
+            }
+            got == ERROR_SUCCESS
+        }
+    }
+
+    /// Write a REG_EXPAND_SZ value (default value), for tests.
+    #[cfg(test)]
+    pub fn set_expand(path: &str, text: &str) {
+        use windows::Win32::System::Registry::REG_EXPAND_SZ;
+        let data: Vec<u8> = wide(text).iter().flat_map(|c| c.to_le_bytes()).collect();
+        unsafe {
+            let mut key = HKEY::default();
+            RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(wide(path).as_ptr()), &mut key)
+                .ok()
+                .unwrap();
+            RegSetValueExW(key, PCWSTR::null(), None, REG_EXPAND_SZ, Some(&data))
+                .ok()
+                .unwrap();
+            let _ = RegCloseKey(key);
+        }
+    }
+
+    /// Whether a key exists below HKCU.
+    pub fn key_exists(path: &str) -> bool {
+        exists_in(HKEY_CURRENT_USER, path)
+    }
+
+    /// Whether a key exists below HKLM (read only; HKLM is never written).
+    pub fn machine_key_exists(path: &str) -> bool {
+        exists_in(HKEY_LOCAL_MACHINE, path)
+    }
     pub fn delete_tree(path: &str) -> Result<()> {
         let got = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(wide(path).as_ptr())) };
         if got == ERROR_SUCCESS || got == ERROR_FILE_NOT_FOUND || got == ERROR_PATH_NOT_FOUND {
@@ -405,6 +476,81 @@ mod tests {
         assert!(text(&r.0, r".pdf\OpenWithProgids", "ThineCraft.PdfCraft.pdf").is_none());
     }
 
+    #[test]
+    fn a_key_with_no_command_is_left_whole() {
+        let r = TestRoot::new();
+        let icon = r"C:\Program Files\PdfCraft\pdfcraft.exe,0";
+        imp::set_text(
+            &format!(r"{}\Applications\pdfcraft.exe\DefaultIcon", r.0),
+            "",
+            icon,
+        )
+        .unwrap();
+        register(Path::new(DIR), &r.0).unwrap();
+        let app = r"Applications\pdfcraft.exe";
+        assert!(text(&r.0, &format!(r"{app}\shell\open\command"), "").is_none());
+        assert!(text(&r.0, app, "FriendlyAppName").is_none());
+        unregister_if_ours(Path::new(DIR), &r.0).unwrap();
+        assert_eq!(
+            text(&r.0, &format!(r"{app}\DefaultIcon"), "").unwrap(),
+            icon
+        );
+        assert!(text(&r.0, r".pdf\OpenWithProgids", "ThineCraft.PdfCraft.pdf").is_none());
+    }
+
+    #[test]
+    fn an_expand_sz_foreign_command_is_left_whole() {
+        let r = TestRoot::new();
+        let cmd = r#""%ProgramFiles%\WordCraft\wordcraft.exe" "%1""#;
+        let key = format!(r"{}\Applications\wordcraft.exe", r.0);
+        imp::set_expand(&format!(r"{key}\shell\open\command"), cmd);
+        imp::set_text(&format!(r"{key}\DefaultIcon"), "", "icon").unwrap();
+        // Read back unexpanded, not as absent.
+        assert_eq!(
+            text(&r.0, r"Applications\wordcraft.exe\shell\open\command", "").unwrap(),
+            cmd
+        );
+        register(Path::new(DIR), &r.0).unwrap();
+        unregister_if_ours(Path::new(DIR), &r.0).unwrap();
+        let app = r"Applications\wordcraft.exe";
+        assert_eq!(
+            text(&r.0, &format!(r"{app}\shell\open\command"), "").unwrap(),
+            cmd
+        );
+        assert_eq!(
+            text(&r.0, &format!(r"{app}\DefaultIcon"), "").unwrap(),
+            "icon"
+        );
+        assert!(text(&r.0, app, "FriendlyAppName").is_none());
+    }
+
+    #[test]
+    fn a_long_command_reads_whole() {
+        let r = TestRoot::new();
+        let cmd = format!("\"C:\\{}\\x.exe\"", "a".repeat(3000));
+        imp::set_text(&format!(r"{}\K\shell\open\command", r.0), "", &cmd).unwrap();
+        assert_eq!(text(&r.0, r"K\shell\open\command", "").unwrap(), cmd);
+    }
+
+    #[test]
+    fn a_per_machine_applications_key_makes_register_skip_ours() {
+        let r = TestRoot::new();
+        // A stand-in for HKLM: a key in the scratch tree.
+        let machine = format!(r"{}\FakeHklm", r.0);
+        imp::set_text(
+            &format!(r"{machine}\pdfcraft.exe\shell\open\command"),
+            "",
+            "msi",
+        )
+        .unwrap();
+        let probe = |exe: &str| imp::key_exists(&format!(r"{machine}\{exe}"));
+        register_with(Path::new(DIR), &r.0, &probe).unwrap();
+        assert!(text(&r.0, r"Applications\pdfcraft.exe\shell\open\command", "").is_none());
+        // Still offered through its ProgId; the other apps get their keys.
+        assert!(text(&r.0, r".pdf\OpenWithProgids", "ThineCraft.PdfCraft.pdf").is_some());
+        assert!(text(&r.0, r"ThineCraft.PdfCraft.pdf\shell\open\command", "").is_some());
+        assert!(text(&r.0, r"Applications\gridcraft.exe\shell\open\command", "").is_some());
+    }
     #[test]
     fn unregister_leaves_another_install_alone() {
         let r = TestRoot::new();
