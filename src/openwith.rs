@@ -76,19 +76,28 @@ pub fn register(install_dir: &Path, root: &str) -> Result<()> {
         let command = open_command(install_dir, app);
         let exe = app.exe_name();
         let app_key = format!(r"{root}\Applications\{exe}");
-        imp::set_text(&app_key, "FriendlyAppName", label(app))?;
-        imp::set_text(&format!(r"{app_key}\shell\open\command"), "", &command)?;
+        // The fork's own installer may already own this key: then it is left whole.
+        let existing = imp::get_text(&format!(r"{app_key}\shell\open\command"), "");
+        let own_app_key = existing
+            .as_deref()
+            .is_none_or(|c| points_into(c, install_dir, app));
+        if own_app_key {
+            imp::set_text(&app_key, "FriendlyAppName", label(app))?;
+            imp::set_text(&format!(r"{app_key}\shell\open\command"), "", &command)?;
+        }
         for kind in kinds(app) {
             let id = prog_id(app, kind);
             let id_key = format!(r"{root}\{id}");
             imp::set_text(&id_key, "", &format!("{} .{kind} file", label(app)))?;
             imp::set_text(&format!(r"{id_key}\shell\open\command"), "", &command)?;
             imp::set_text(&format!(r"{root}\.{kind}\OpenWithProgids"), &id, "")?;
-            imp::set_text(
-                &format!(r"{app_key}\SupportedTypes"),
-                &format!(".{kind}"),
-                "",
-            )?;
+            if own_app_key {
+                imp::set_text(
+                    &format!(r"{app_key}\SupportedTypes"),
+                    &format!(".{kind}"),
+                    "",
+                )?;
+            }
         }
     }
     Ok(())
@@ -363,6 +372,37 @@ mod tests {
         assert!(text(&r.0, r"Applications\EXCEL.EXE\shell\open\command", "").is_some());
         // Removing again is fine and removes nothing.
         assert_eq!(unregister_if_ours(Path::new(DIR), &r.0).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_fork_installers_applications_key_is_left_whole() {
+        let r = TestRoot::new();
+        let msi = r#""C:\Program Files\PdfCraft\pdfcraft.exe" "%1""#;
+        let icon = r"C:\Program Files\PdfCraft\pdfcraft.exe,0";
+        let key = format!(r"{}\Applications\pdfcraft.exe", r.0);
+        imp::set_text(&format!(r"{key}\shell\open\command"), "", msi).unwrap();
+        imp::set_text(&format!(r"{key}\DefaultIcon"), "", icon).unwrap();
+        imp::set_text(&key, "FriendlyAppName", "PdfCraft MSI").unwrap();
+        let check = || {
+            let app = r"Applications\pdfcraft.exe";
+            assert_eq!(
+                text(&r.0, &format!(r"{app}\shell\open\command"), "").unwrap(),
+                msi
+            );
+            assert_eq!(
+                text(&r.0, &format!(r"{app}\DefaultIcon"), "").unwrap(),
+                icon
+            );
+            assert_eq!(text(&r.0, app, "FriendlyAppName").unwrap(), "PdfCraft MSI");
+            assert!(text(&r.0, &format!(r"{app}\SupportedTypes"), ".pdf").is_none());
+        };
+        register(Path::new(DIR), &r.0).unwrap();
+        check();
+        // Still offered through its ProgId.
+        assert!(text(&r.0, r".pdf\OpenWithProgids", "ThineCraft.PdfCraft.pdf").is_some());
+        unregister_if_ours(Path::new(DIR), &r.0).unwrap();
+        check();
+        assert!(text(&r.0, r".pdf\OpenWithProgids", "ThineCraft.PdfCraft.pdf").is_none());
     }
 
     #[test]
