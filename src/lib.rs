@@ -23,6 +23,7 @@ pub mod linkreg;
 pub mod openflow;
 pub mod openlink;
 pub mod opener;
+pub mod openwith;
 pub mod synclink;
 pub mod sysinfo;
 pub mod takeover;

@@ -1,0 +1,381 @@
+//! Adding the four Craft apps to Windows' "Open with" lists, for the signed-in user
+//! only (HKCU, no administrator needed).
+//!
+//! What is written, below `root` (normally `Software\Classes`), for each app and kind:
+//!
+//! * a ProgId `ThineCraft.<App>.<kind>` (the kind is the extension without its dot,
+//!   e.g. `ThineCraft.GridCraft.xlsx`) with a friendly name and
+//!   `shell\open\command` = `"<install dir>\<exe>" -- "%1"` (the `--` convention of
+//!   `opener::launch_args`);
+//! * the value `<ProgId>` in `.<kind>\OpenWithProgids`;
+//! * `Applications\<exe>` with `FriendlyAppName`, a `SupportedTypes` key holding each
+//!   `.<kind>`, and the same `shell\open\command`.
+//!
+//! The default value of an `.<kind>` key is never written or changed (design D419):
+//! the apps are offered, never made the default.
+
+use crate::apptable::CraftApp;
+use anyhow::Result;
+use std::path::Path;
+
+/// Where file kinds and programs are registered for the current user.
+pub const CLASSES_ROOT: &str = r"Software\Classes";
+
+const ALL: [CraftApp; 4] = [
+    CraftApp::GridCraft,
+    CraftApp::WordCraft,
+    CraftApp::PdfCraft,
+    CraftApp::SolidCraft,
+];
+
+/// The name shown in "Open with" and the Start menu.
+pub fn label(app: CraftApp) -> &'static str {
+    match app {
+        CraftApp::GridCraft => "GridCraft",
+        CraftApp::WordCraft => "WordCraft",
+        CraftApp::PdfCraft => "PdfCraft",
+        CraftApp::SolidCraft => "SolidCraft",
+    }
+}
+
+/// The kinds (extensions without the dot) each app lists in its own installer.
+pub fn kinds(app: CraftApp) -> &'static [&'static str] {
+    match app {
+        CraftApp::GridCraft => &["xlsx", "xlsm", "xlsb", "ods", "csv", "tsv"],
+        CraftApp::WordCraft => &[
+            "docx", "docm", "dotx", "dotm", "doc", "dot", "rtf", "odt", "md", "txt",
+        ],
+        CraftApp::PdfCraft => &["pdf"],
+        CraftApp::SolidCraft => &["sc", "scprt", "scasm", "scdwg"],
+    }
+}
+
+/// The ProgId for one app and kind.
+pub fn prog_id(app: CraftApp, kind: &str) -> String {
+    format!("ThineCraft.{}.{kind}", label(app))
+}
+
+/// The open command: `"<dir>\<exe>" -- "%1"`.
+pub fn open_command(install_dir: &Path, app: CraftApp) -> String {
+    format!(
+        "\"{}\" -- \"%1\"",
+        install_dir.join(app.exe_name()).display()
+    )
+}
+
+/// Whether `command` starts the app from `install_dir` (compared without regard to case).
+fn points_into(command: &str, install_dir: &Path, app: CraftApp) -> bool {
+    let ours = format!("\"{}\"", install_dir.join(app.exe_name()).display()).to_lowercase();
+    command.to_lowercase().starts_with(&ours)
+}
+
+/// Put the four apps into "Open with", pointing at the exes in `install_dir`.
+/// Safe to run again: the same values are written over themselves.
+pub fn register(install_dir: &Path, root: &str) -> Result<()> {
+    for app in ALL {
+        let command = open_command(install_dir, app);
+        let exe = app.exe_name();
+        let app_key = format!(r"{root}\Applications\{exe}");
+        imp::set_text(&app_key, "FriendlyAppName", label(app))?;
+        imp::set_text(&format!(r"{app_key}\shell\open\command"), "", &command)?;
+        for kind in kinds(app) {
+            let id = prog_id(app, kind);
+            let id_key = format!(r"{root}\{id}");
+            imp::set_text(&id_key, "", &format!("{} .{kind} file", label(app)))?;
+            imp::set_text(&format!(r"{id_key}\shell\open\command"), "", &command)?;
+            imp::set_text(&format!(r"{root}\.{kind}\OpenWithProgids"), &id, "")?;
+            imp::set_text(
+                &format!(r"{app_key}\SupportedTypes"),
+                &format!(".{kind}"),
+                "",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Take out only what points into `install_dir`. A ProgId or `Applications\<exe>` that
+/// starts the app from somewhere else, an Office ProgId, and every default value stay.
+/// Gives back how many keys it removed.
+pub fn unregister_if_ours(install_dir: &Path, root: &str) -> Result<usize> {
+    let mut removed = 0;
+    for app in ALL {
+        let app_key = format!(r"{root}\Applications\{}", app.exe_name());
+        let cmd = imp::get_text(&format!(r"{app_key}\shell\open\command"), "");
+        if cmd
+            .as_deref()
+            .is_some_and(|c| points_into(c, install_dir, app))
+        {
+            imp::delete_tree(&app_key)?;
+            removed += 1;
+        }
+        for kind in kinds(app) {
+            let id = prog_id(app, kind);
+            let id_key = format!(r"{root}\{id}");
+            let cmd = imp::get_text(&format!(r"{id_key}\shell\open\command"), "");
+            match cmd {
+                Some(c) if points_into(&c, install_dir, app) => {
+                    imp::delete_tree(&id_key)?;
+                    imp::delete_value(&format!(r"{root}\.{kind}\OpenWithProgids"), &id)?;
+                    removed += 1;
+                }
+                // The ProgId is gone but its listing was left behind: the name is ours.
+                None => imp::delete_value(&format!(r"{root}\.{kind}\OpenWithProgids"), &id)?,
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(removed)
+}
+
+#[cfg(not(windows))]
+mod imp {
+    use anyhow::Result;
+    pub fn set_text(_: &str, _: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
+    pub fn get_text(_: &str, _: &str) -> Option<String> {
+        None
+    }
+    pub fn delete_tree(_: &str) -> Result<()> {
+        Ok(())
+    }
+    pub fn delete_value(_: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use anyhow::Result;
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyW,
+        RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetValueExW,
+    };
+    use windows::core::PCWSTR;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    /// Write a text value (`name` empty is the default value), creating the key.
+    pub fn set_text(path: &str, name: &str, text: &str) -> Result<()> {
+        let data: Vec<u8> = wide(text).iter().flat_map(|c| c.to_le_bytes()).collect();
+        unsafe {
+            let mut key = HKEY::default();
+            RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(wide(path).as_ptr()), &mut key).ok()?;
+            let out =
+                RegSetValueExW(key, PCWSTR(wide(name).as_ptr()), None, REG_SZ, Some(&data)).ok();
+            let _ = RegCloseKey(key);
+            Ok(out?)
+        }
+    }
+
+    /// A text value of a key; `name` empty is the default value.
+    pub fn get_text(path: &str, name: &str) -> Option<String> {
+        unsafe {
+            let mut data = vec![0u16; 2048];
+            let mut len = (data.len() * 2) as u32;
+            let name_w = wide(name);
+            let got = RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(wide(path).as_ptr()),
+                if name.is_empty() {
+                    PCWSTR::null()
+                } else {
+                    PCWSTR(name_w.as_ptr())
+                },
+                RRF_RT_REG_SZ,
+                None,
+                Some(data.as_mut_ptr().cast()),
+                Some(&mut len),
+            );
+            if got != ERROR_SUCCESS {
+                return None;
+            }
+            let n = (len as usize / 2).saturating_sub(1);
+            Some(String::from_utf16_lossy(&data[..n]))
+        }
+    }
+
+    pub fn delete_tree(path: &str) -> Result<()> {
+        let got = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(wide(path).as_ptr())) };
+        if got == ERROR_SUCCESS || got == ERROR_FILE_NOT_FOUND || got == ERROR_PATH_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("could not remove registry key {path}"))
+        }
+    }
+
+    pub fn delete_value(path: &str, name: &str) -> Result<()> {
+        let got = unsafe {
+            RegDeleteKeyValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(wide(path).as_ptr()),
+                PCWSTR(wide(name).as_ptr()),
+            )
+        };
+        if got == ERROR_SUCCESS || got == ERROR_FILE_NOT_FOUND || got == ERROR_PATH_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!(
+                "could not remove registry value {name} of {path}"
+            ))
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// A scratch registry tree below HKCU, removed afterwards. Never the real `Software\Classes`.
+    struct TestRoot(String);
+    impl TestRoot {
+        fn new() -> Self {
+            let n = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            TestRoot(format!(
+                r"Software\DriveCraftTest\{}-{n}",
+                std::process::id()
+            ))
+        }
+    }
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            imp::delete_tree(&self.0).unwrap();
+        }
+    }
+
+    const DIR: &str = r"C:\Apps\DriveCraft";
+
+    fn text(root: &str, rel: &str, name: &str) -> Option<String> {
+        imp::get_text(&format!(r"{root}\{rel}"), name)
+    }
+
+    #[test]
+    fn register_writes_prog_ids_and_open_with() {
+        let r = TestRoot::new();
+        register(Path::new(DIR), &r.0).unwrap();
+        let cmd = r#""C:\Apps\DriveCraft\gridcraft.exe" -- "%1""#;
+        assert_eq!(
+            text(&r.0, "ThineCraft.GridCraft.xlsx", "").unwrap(),
+            "GridCraft .xlsx file"
+        );
+        assert_eq!(
+            text(&r.0, r"ThineCraft.GridCraft.xlsx\shell\open\command", "").unwrap(),
+            cmd
+        );
+        assert_eq!(
+            text(&r.0, r".xlsx\OpenWithProgids", "ThineCraft.GridCraft.xlsx").unwrap(),
+            ""
+        );
+        assert_eq!(
+            text(&r.0, r"Applications\gridcraft.exe", "FriendlyAppName").unwrap(),
+            "GridCraft"
+        );
+        assert_eq!(
+            text(&r.0, r"Applications\gridcraft.exe\shell\open\command", "").unwrap(),
+            cmd
+        );
+        assert!(text(&r.0, r"Applications\gridcraft.exe\SupportedTypes", ".tsv").is_some());
+        // The other three apps, one kind each.
+        assert!(text(&r.0, r".txt\OpenWithProgids", "ThineCraft.WordCraft.txt").is_some());
+        assert!(text(&r.0, r".pdf\OpenWithProgids", "ThineCraft.PdfCraft.pdf").is_some());
+        assert_eq!(
+            text(&r.0, r"Applications\solidcraft.exe\shell\open\command", "").unwrap(),
+            r#""C:\Apps\DriveCraft\solidcraft.exe" -- "%1""#
+        );
+        assert!(
+            text(
+                &r.0,
+                r".scdwg\OpenWithProgids",
+                "ThineCraft.SolidCraft.scdwg"
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn register_never_touches_a_default() {
+        let r = TestRoot::new();
+        imp::set_text(&format!(r"{}\.xlsx", r.0), "", "Excel.Sheet.12").unwrap();
+        register(Path::new(DIR), &r.0).unwrap();
+        assert_eq!(text(&r.0, ".xlsx", "").unwrap(), "Excel.Sheet.12");
+        // A kind with no default stays without one.
+        assert!(text(&r.0, ".pdf", "").is_none());
+        assert!(text(&r.0, ".csv", "").is_none());
+        // And again after removing.
+        unregister_if_ours(Path::new(DIR), &r.0).unwrap();
+        assert_eq!(text(&r.0, ".xlsx", "").unwrap(), "Excel.Sheet.12");
+        assert!(text(&r.0, ".pdf", "").is_none());
+    }
+
+    #[test]
+    fn register_twice_changes_nothing() {
+        let r = TestRoot::new();
+        register(Path::new(DIR), &r.0).unwrap();
+        let probe = |r: &str| {
+            vec![
+                text(r, "ThineCraft.WordCraft.docx", ""),
+                text(r, r"ThineCraft.WordCraft.docx\shell\open\command", ""),
+                text(r, r".docx\OpenWithProgids", "ThineCraft.WordCraft.docx"),
+                text(r, r"Applications\wordcraft.exe\SupportedTypes", ".md"),
+                text(r, r"Applications\wordcraft.exe\shell\open\command", ""),
+            ]
+        };
+        let first = probe(&r.0);
+        register(Path::new(DIR), &r.0).unwrap();
+        assert_eq!(probe(&r.0), first);
+        assert!(first.iter().all(|v| v.is_some()));
+    }
+
+    #[test]
+    fn unregister_removes_ours_and_leaves_others() {
+        let r = TestRoot::new();
+        imp::set_text(
+            &format!(r"{}\.xlsx\OpenWithProgids", r.0),
+            "Excel.Sheet.12",
+            "",
+        )
+        .unwrap();
+        imp::set_text(
+            &format!(r"{}\Applications\EXCEL.EXE\shell\open\command", r.0),
+            "",
+            r#""C:\O\EXCEL.EXE" "%1""#,
+        )
+        .unwrap();
+        register(Path::new(DIR), &r.0).unwrap();
+        let removed = unregister_if_ours(Path::new(r"c:\apps\drivecraft"), &r.0).unwrap();
+        assert!(removed > 4);
+        assert!(text(&r.0, "ThineCraft.GridCraft.xlsx", "").is_none());
+        assert!(text(&r.0, r".xlsx\OpenWithProgids", "ThineCraft.GridCraft.xlsx").is_none());
+        assert!(text(&r.0, r"Applications\gridcraft.exe\shell\open\command", "").is_none());
+        assert!(text(&r.0, r"Applications\gridcraft.exe\SupportedTypes", ".csv").is_none());
+        assert!(text(&r.0, r".pdf\OpenWithProgids", "ThineCraft.PdfCraft.pdf").is_none());
+        assert_eq!(
+            text(&r.0, r".xlsx\OpenWithProgids", "Excel.Sheet.12").unwrap(),
+            ""
+        );
+        assert!(text(&r.0, r"Applications\EXCEL.EXE\shell\open\command", "").is_some());
+        // Removing again is fine and removes nothing.
+        assert_eq!(unregister_if_ours(Path::new(DIR), &r.0).unwrap(), 0);
+    }
+
+    #[test]
+    fn unregister_leaves_another_install_alone() {
+        let r = TestRoot::new();
+        register(Path::new(r"C:\Other\DriveCraft"), &r.0).unwrap();
+        assert_eq!(unregister_if_ours(Path::new(DIR), &r.0).unwrap(), 0);
+        // A folder that only starts the same way is not ours either.
+        assert_eq!(
+            unregister_if_ours(Path::new(r"C:\Other\Drive"), &r.0).unwrap(),
+            0
+        );
+        assert!(text(&r.0, r".docx\OpenWithProgids", "ThineCraft.WordCraft.docx").is_some());
+        assert!(text(&r.0, r"Applications\pdfcraft.exe\shell\open\command", "").is_some());
+    }
+}

@@ -1867,6 +1867,10 @@ fn show_window(app: &AppHandle) {
 /// The argument the uninstaller starts DriveCraft with, before removing it.
 const LEAVE_ARG: &str = "--uninstall-cleanup";
 
+/// The argument the installer starts DriveCraft with, after copying the Craft apps beside it:
+/// add them to "Open with" for this user, then exit without opening a window.
+const REGISTER_APPS_ARG: &str = "--register-apps";
+
 /// Put back everything DriveCraft changed on this computer outside its own folders:
 /// the browser's Sync button, the folders listed in File Explorer and their
 /// right-click menu, and starting with Windows. Files, the catalog, the sign-in
@@ -1911,6 +1915,10 @@ fn leave_as_found() {
         }
     }
     let _ = drivecraft::explorer::set_menu(&exe, &[]);
+    // The Craft apps listed in "Open with" (only entries that point into this install folder).
+    if let Some(dir) = exe.parent() {
+        let _ = drivecraft::openwith::unregister_if_ours(dir, drivecraft::openwith::CLASSES_ROOT);
+    }
     if !name.is_empty() {
         drivecraft::takeover::remove_startup("DriveCraft", &name);
     }
@@ -1975,6 +1983,12 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if drivecraft::openflow::plan(&args) == drivecraft::openflow::Plan::Normal && args.iter().any(|a| a == LEAVE_ARG) {
         leave_as_found();
+        return;
+    }
+    if drivecraft::openflow::plan(&args) == drivecraft::openflow::Plan::Normal && args.iter().any(|a| a == REGISTER_APPS_ARG) {
+        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf)) {
+            let _ = drivecraft::openwith::register(&dir, drivecraft::openwith::CLASSES_ROOT);
+        }
         return;
     }
     tauri::Builder::default()
