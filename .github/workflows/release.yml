@@ -60,6 +60,10 @@ jobs:
                   "package": a["package"],
                   "exe": a["exe"],
                   "licences": " ".join(a["licences"]),
+                  # Optional inputs; an empty string means the app does not use it.
+                  "build_sha_env": a.get("build_sha_env", ""),
+                  "fonts_ref": a.get("fonts_ref", ""),
+                  "i18n": "true" if a.get("i18n") else "",
               }
               for a in apps
           ]
@@ -85,13 +89,68 @@ jobs:
           path: fork
           persist-credentials: false
 
+      # Build inputs the fork's own release build uses (its release.yml calls
+      # storytold/craft-common-actions, which checks out craft-fonts at the ref
+      # the fork names and craft-i18n at the SHA in the fork's craft-i18n.rev, and
+      # builds with CRAFT_FONTS_DIR/CRAFT_I18N_DIR and *_REQUIRED=1). Without them
+      # the UI would be English only and carry no CJK or other font faces.
+      - name: Check out craft-fonts
+        if: matrix.fonts_ref != ''
+        uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-fonts
+          ref: ${{ matrix.fonts_ref }}
+          path: craft-fonts
+          persist-credentials: false
+
+      - name: Read the fork's craft-i18n pin
+        id: i18n
+        if: matrix.i18n == 'true'
+        shell: pwsh
+        run: |
+          $pin = "fork/craft-i18n.rev"
+          if (-not (Test-Path $pin)) { throw "${{ matrix.name }} has no craft-i18n.rev at the pinned commit" }
+          $rev = (Get-Content $pin -Raw).Trim()
+          if ($rev -notmatch '^[0-9a-f]{40}$') { throw "craft-i18n.rev must hold one 40-character SHA, found '$rev'" }
+          "rev=$rev" >> $env:GITHUB_OUTPUT
+
+      - name: Check out craft-i18n
+        if: matrix.i18n == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-i18n
+          ref: ${{ steps.i18n.outputs.rev }}
+          path: craft-i18n
+          persist-credentials: false
+
+      # Make a missing input fail the build rather than ship English-only or fontless.
+      - name: Set the build inputs
+        shell: pwsh
+        env:
+          FONTS_REF: ${{ matrix.fonts_ref }}
+          I18N: ${{ matrix.i18n }}
+          BUILD_SHA_ENV: ${{ matrix.build_sha_env }}
+          COMMIT: ${{ matrix.commit }}
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          if ($env:FONTS_REF) {
+            "CRAFT_FONTS_DIR=$ws/craft-fonts" >> $env:GITHUB_ENV
+            "CRAFT_FONTS_REQUIRED=1" >> $env:GITHUB_ENV
+          }
+          if ($env:I18N) {
+            "CRAFT_I18N_DIR=$ws/craft-i18n" >> $env:GITHUB_ENV
+            "CRAFT_I18N_REQUIRED=1" >> $env:GITHUB_ENV
+          }
+          # The commit the fork bakes into its exe (its own release build sets the same variable).
+          if ($env:BUILD_SHA_ENV) { "$($env:BUILD_SHA_ENV)=$($env:COMMIT)" >> $env:GITHUB_ENV }
+
       # A fork's own rust-toolchain.toml (SolidCraft pins 1.99.1) is picked up by
       # rustup when cargo runs inside the fork's folder.
       - name: Reuse earlier builds
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: fork
-          key: ${{ matrix.repo }}-${{ matrix.commit }}
+          key: ${{ matrix.repo }}-${{ matrix.commit }}-${{ matrix.fonts_ref }}-${{ steps.i18n.outputs.rev }}
 
       - name: Build ${{ matrix.exe }}
         working-directory: fork
@@ -115,6 +174,17 @@ jobs:
           foreach ($l in $env:APP_LICENCES -split ' ') {
             if (-not (Test-Path "fork/$l")) { throw "$env:APP_NAME has no $l at the pinned commit" }
             Copy-Item "fork/$l" $dest
+          }
+          # Embedded craft-fonts: ship each family's OFL text as the forks' packaging does
+          # (OFL-<family>.txt), and fail if a family has none.
+          if ($env:CRAFT_FONTS_DIR) {
+            $families = @(Get-ChildItem "$env:CRAFT_FONTS_DIR/fonts" -Directory)
+            if ($families.Count -eq 0) { throw "craft-fonts has no font families" }
+            foreach ($family in $families) {
+              $ofl = Join-Path $family.FullName 'OFL.txt'
+              if (-not (Test-Path $ofl)) { throw "craft-fonts family $($family.Name) has no OFL.txt" }
+              Copy-Item $ofl "$dest/OFL-$($family.Name).txt"
+            }
           }
           Get-ChildItem stage -Recurse -File | ForEach-Object { "$($_.FullName.Substring((Resolve-Path stage).Path.Length + 1))  $($_.Length)" }
 

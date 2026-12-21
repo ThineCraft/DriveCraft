@@ -12,6 +12,11 @@
 # package  the cargo package that builds the app's exe
 # exe      the exe's file name; it must match src/apptable.rs
 # licences files at the fork's root to ship under licences\<app>\ in the installer
+# build_sha_env  (optional) the env var the fork reads for the commit baked into its exe
+# fonts_ref       (optional) storytold/craft-fonts commit the fork's own release build uses;
+#                 set means CRAFT_FONTS_DIR + CRAFT_FONTS_REQUIRED=1, and the OFL texts ship in licences\<app>\
+# i18n            (optional) true: the fork's release build embeds storytold/craft-i18n at the SHA
+#                 in its craft-i18n.rev (CRAFT_I18N_DIR + CRAFT_I18N_REQUIRED=1)
 
 [[app]]
 name = "GridCraft"
@@ -19,6 +24,8 @@ repo = "ThineCraft/GridCraft"
 commit = "9b16c5b3dd42200bab2850f2e7e6ffd6a8958659"
 package = "gridcraft"
 exe = "gridcraft.exe"
+build_sha_env = "GRIDCRAFT_BUILD_SHA"
+fonts_ref = "37827adc41fd165f9a9234ac40f94dbad353aa69"
 licences = ["LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "ATTRIBUTION.md"]
 
 [[app]]
@@ -27,6 +34,9 @@ repo = "ThineCraft/WordCraft"
 commit = "b0fbbfeb8f4377e64383cb4994ed9d16d4ed67b4"
 package = "wordcraft"
 exe = "wordcraft.exe"
+build_sha_env = "WORDCRAFT_BUILD_SHA"
+fonts_ref = "b076417b5880bd4154bd22f00695b1d28c6bea83"
+i18n = true
 licences = ["LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "ATTRIBUTION.md"]
 
 [[app]]
@@ -35,6 +45,9 @@ repo = "ThineCraft/PdfCraft"
 commit = "3d51734b86c9b9cd3a3fbcfee9a5e5bbe6e32984"
 package = "pdfcraft"
 exe = "pdfcraft.exe"
+build_sha_env = "PDFCRAFT_BUILD_SHA"
+fonts_ref = "b076417b5880bd4154bd22f00695b1d28c6bea83"
+i18n = true
 licences = ["LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "ATTRIBUTION.md", "ATTRIBUTION.toml", "LICENSES.toml"]
 
 [[app]]
@@ -43,4 +56,6 @@ repo = "ThineCraft/SolidCraft"
 commit = "ad27e1e1cdb7afe23f634bea6af21a516121a2a8"
 package = "solidcraft"
 exe = "solidcraft.exe"
+# SolidCraft's own release build uses no craft-fonts or craft-i18n (its locales are in the repo)
+# and reads no build-commit variable, so none of the optional fields apply.
 licences = ["LICENSE-APACHE", "LICENSE-MIT", "LICENSE-BRAND", "NOTICE", "ATTRIBUTION.md", "THIRD-PARTY-LICENSES.txt", "DISCLAIMER.md"]

@@ -73,3 +73,35 @@ fn bundle_manifest_exes_match_the_app_table() {
         }
     }
 }
+#[test]
+fn bundle_manifest_build_inputs_are_well_formed() {
+    for e in entries() {
+        let name = text(&e, "name");
+        if let Some(r) = e.get("fonts_ref") {
+            let r = r.as_str().expect("fonts_ref is text");
+            assert!(
+                r.len() == 40 && r.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "{name}: fonts_ref must be a full lowercase SHA of storytold/craft-fonts"
+            );
+        }
+        if let Some(i) = e.get("i18n") {
+            assert!(i.as_bool().is_some(), "{name}: i18n is true or false");
+        }
+        if let Some(v) = e.get("build_sha_env") {
+            let v = v.as_str().expect("build_sha_env is text");
+            assert_eq!(v, format!("{}_BUILD_SHA", name.to_uppercase()), "{name}: unexpected build-commit variable");
+        }
+    }
+}
+
+#[test]
+fn bundle_manifest_matches_each_forks_release_inputs() {
+    // What each fork's own release build uses (found in its release.yml / build.rs at the pinned commit).
+    let want = [("GridCraft", true, false), ("WordCraft", true, true), ("PdfCraft", true, true), ("SolidCraft", false, false)];
+    let all = entries();
+    for (name, fonts, i18n) in want {
+        let e = all.iter().find(|e| text(e, "name") == name).unwrap();
+        assert_eq!(e.contains_key("fonts_ref"), fonts, "{name}: craft-fonts");
+        assert_eq!(e.get("i18n").and_then(|v| v.as_bool()).unwrap_or(false), i18n, "{name}: craft-i18n");
+    }
+}
