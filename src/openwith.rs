@@ -332,6 +332,11 @@ mod tests {
 
     const DIR: &str = r"C:\Apps\DriveCraft";
 
+    /// `register` with no per-machine key anywhere: tests never read the real HKLM.
+    fn register(install_dir: &Path, root: &str) -> Result<()> {
+        register_with(install_dir, root, &|_| false)
+    }
+
     fn text(root: &str, rel: &str, name: &str) -> Option<String> {
         imp::get_text(&format!(r"{root}\{rel}"), name)
     }
