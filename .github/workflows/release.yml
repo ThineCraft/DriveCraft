@@ -3,8 +3,11 @@
 # It is started by hand (Actions > Release installer > Run workflow), never by a
 # push, so ordinary commits cost nothing. Each run:
 #
+#   0. builds GridCraft, WordCraft, PdfCraft and SolidCraft, each from its fork at
+#      the commit pinned in bundle/apps.toml, in four parallel jobs;
 #   1. runs the tests;
-#   2. builds the command-line program and the desktop app, and packs the installer;
+#   2. builds the command-line program and the desktop app, and packs the installer
+#      with the four Craft apps and their licence files inside;
 #   3. has GitHub sign a statement of where the installer came from: this
 #      repository, this commit, this workflow. Anyone can check it with
 #         gh attestation verify DriveCraft_<version>_x64-setup.exe --repo ThineCraft/DriveCraft
@@ -29,11 +32,125 @@ permissions:
   attestations: write   # to store it
 
 jobs:
+  # Reads bundle/apps.toml (the four Craft apps and the commit of each) into a
+  # matrix with one entry per app.
+  plan:
+    name: Plan the Craft apps
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read bundle/apps.toml
+        id: matrix
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, tomllib
+          with open("bundle/apps.toml", "rb") as f:
+              apps = tomllib.load(f)["app"]
+          if len(apps) != 4:
+              raise SystemExit(f"expected four apps in bundle/apps.toml, found {len(apps)}")
+          include = [
+              {
+                  "name": a["name"],
+                  "repo": a["repo"],
+                  "commit": a["commit"],
+                  "package": a["package"],
+                  "exe": a["exe"],
+                  "licences": " ".join(a["licences"]),
+              }
+              for a in apps
+          ]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("matrix=" + json.dumps({"include": include}) + "\n")
+          PY
+
+  # One job per Craft app: build its fork at the pinned commit. The forks and
+  # their git dependencies are public, so no token is needed.
+  app:
+    name: Build ${{ matrix.name }}
+    needs: plan
+    runs-on: windows-latest
+    strategy:
+      fail-fast: true
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Check out ${{ matrix.repo }} at ${{ matrix.commit }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.commit }}
+          path: fork
+          persist-credentials: false
+
+      # A fork's own rust-toolchain.toml (SolidCraft pins 1.99.1) is picked up by
+      # rustup when cargo runs inside the fork's folder.
+      - name: Reuse earlier builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fork
+          key: ${{ matrix.repo }}-${{ matrix.commit }}
+
+      - name: Build ${{ matrix.exe }}
+        working-directory: fork
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked -p ${{ matrix.package }} --features thinecraft-bundle
+
+      - name: Gather the exe and its licence files
+        shell: pwsh
+        env:
+          APP_NAME: ${{ matrix.name }}
+          APP_EXE: ${{ matrix.exe }}
+          APP_LICENCES: ${{ matrix.licences }}
+        run: |
+          $exe = "fork/target/release/$env:APP_EXE"
+          if (-not (Test-Path $exe)) { throw "$env:APP_EXE was not built" }
+          $dest = "stage/licences/$env:APP_NAME"
+          New-Item -ItemType Directory -Force $dest | Out-Null
+          Copy-Item $exe "stage/$env:APP_EXE"
+          foreach ($l in $env:APP_LICENCES -split ' ') {
+            if (-not (Test-Path "fork/$l")) { throw "$env:APP_NAME has no $l at the pinned commit" }
+            Copy-Item "fork/$l" $dest
+          }
+          Get-ChildItem stage -Recurse -File | ForEach-Object { "$($_.FullName.Substring((Resolve-Path stage).Path.Length + 1))  $($_.Length)" }
+
+      - name: Keep ${{ matrix.name }} for the installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: craft-app-${{ matrix.name }}
+          path: stage
+          if-no-files-found: error
+
   windows:
     name: Windows installer
+    needs: app
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      # The four exes go flat into app/bundle-apps/, and each app's licence files
+      # into app/bundle-apps/licences/<app>/ (tauri.conf.json maps both into the installer).
+      - name: Fetch the four Craft apps
+        uses: actions/download-artifact@v4
+        with:
+          pattern: craft-app-*
+          merge-multiple: true
+          path: app/bundle-apps
+
+      - name: Check the Craft apps are all here
+        shell: pwsh
+        run: |
+          foreach ($exe in 'gridcraft.exe', 'wordcraft.exe', 'pdfcraft.exe', 'solidcraft.exe') {
+            if (-not (Test-Path "app/bundle-apps/$exe")) { throw "$exe was not downloaded" }
+          }
+          foreach ($app in 'GridCraft', 'WordCraft', 'PdfCraft', 'SolidCraft') {
+            if (-not (Get-ChildItem "app/bundle-apps/licences/$app" -File -ErrorAction SilentlyContinue)) { throw "no licence files for $app" }
+          }
+          Get-ChildItem app/bundle-apps -Recurse -File | ForEach-Object { $_.FullName }
 
       - uses: actions/setup-node@v4
         with:
@@ -64,6 +181,23 @@ jobs:
       - name: Build the desktop app and pack the installer
         working-directory: app
         run: npx --yes @tauri-apps/cli@2.12.4 build
+
+      # The installer is a 7-Zip-readable NSIS archive: list what it will install
+      # and fail if any of the four Craft exes (or DriveCraft's own) is missing.
+      - name: Check the four Craft apps are in the installer
+        shell: pwsh
+        run: |
+          $installer = @(Get-ChildItem target/release/bundle/nsis/*-setup.exe)
+          if ($installer.Count -ne 1) { throw "expected one installer, found $($installer.Count)" }
+          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+          if (-not $sevenZip) { $sevenZip = "$env:ProgramFiles\7-Zip\7z.exe" }
+          $listing = & $sevenZip l -ba $installer[0].FullName | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "7-Zip could not list $($installer[0].Name)" }
+          $missing = @('drivecraft.exe', 'gridcraft.exe', 'wordcraft.exe', 'pdfcraft.exe', 'solidcraft.exe') |
+            Where-Object { $listing -notmatch "(?m)(^|[\s\\/])$([regex]::Escape($_))\s*$" }
+          if ($missing) { throw "missing from the installer: $($missing -join ', ')`n$listing" }
+          if ($listing -notmatch 'licences') { throw "no licences folder in the installer`n$listing" }
+          "The installer carries all four Craft apps." >> $env:GITHUB_STEP_SUMMARY
 
       - name: Find the installer
         id: installer
@@ -108,9 +242,9 @@ jobs:
           if ($existing -eq "true") {
             # A draft of this version already exists: replace its files and notes.
             gh release upload $tag @files --clobber
-            gh release edit $tag --target "${{ github.sha }}" --notes $notes
+            gh release edit $tag --target "${{ github.sha }}" --title "ThineCraft desktop ${{ steps.installer.outputs.version }}" --notes $notes
           } elseif ($existing) {
             throw "$tag is already published; raise the version before building again"
           } else {
-            gh release create $tag @files --draft --target "${{ github.sha }}" --title "DriveCraft ${{ steps.installer.outputs.version }}" --notes $notes
+            gh release create $tag @files --draft --target "${{ github.sha }}" --title "ThineCraft desktop ${{ steps.installer.outputs.version }}" --notes $notes
           }

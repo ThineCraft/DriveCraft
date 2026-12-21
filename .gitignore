@@ -1,3 +1,4 @@
 /target
 /app/gen
 __pycache__/
+/app/bundle-apps

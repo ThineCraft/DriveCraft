@@ -1,0 +1,46 @@
+# The four Craft desktop apps shipped inside the ThineCraft desktop installer.
+#
+# Each one is built from its fork at the pinned commit (the tip of that fork's
+# `desktop-build` branch) with `cargo build --release --locked -p <package>
+# --features thinecraft-bundle`. To ship a newer build, change the commit here,
+# raise the version in app/tauri.conf.json and app/Cargo.toml, and run the
+# "Release installer" workflow. The workflow reads this file; the test
+# `cargo test -p drivecraft bundle_manifest` checks its shape.
+#
+# repo     GitHub repository of the fork
+# commit   full 40-character SHA, lowercase
+# package  the cargo package that builds the app's exe
+# exe      the exe's file name; it must match src/apptable.rs
+# licences files at the fork's root to ship under licences\<app>\ in the installer
+
+[[app]]
+name = "GridCraft"
+repo = "ThineCraft/GridCraft"
+commit = "9b16c5b3dd42200bab2850f2e7e6ffd6a8958659"
+package = "gridcraft"
+exe = "gridcraft.exe"
+licences = ["LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "ATTRIBUTION.md"]
+
+[[app]]
+name = "WordCraft"
+repo = "ThineCraft/WordCraft"
+commit = "b0fbbfeb8f4377e64383cb4994ed9d16d4ed67b4"
+package = "wordcraft"
+exe = "wordcraft.exe"
+licences = ["LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "ATTRIBUTION.md"]
+
+[[app]]
+name = "PdfCraft"
+repo = "ThineCraft/PdfCraft"
+commit = "3d51734b86c9b9cd3a3fbcfee9a5e5bbe6e32984"
+package = "pdfcraft"
+exe = "pdfcraft.exe"
+licences = ["LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "ATTRIBUTION.md", "ATTRIBUTION.toml", "LICENSES.toml"]
+
+[[app]]
+name = "SolidCraft"
+repo = "ThineCraft/SolidCraft"
+commit = "ad27e1e1cdb7afe23f634bea6af21a516121a2a8"
+package = "solidcraft"
+exe = "solidcraft.exe"
+licences = ["LICENSE-APACHE", "LICENSE-MIT", "LICENSE-BRAND", "NOTICE", "ATTRIBUTION.md", "THIRD-PARTY-LICENSES.txt", "DISCLAIMER.md"]
