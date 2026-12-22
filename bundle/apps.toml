@@ -21,7 +21,7 @@
 [[app]]
 name = "GridCraft"
 repo = "ThineCraft/GridCraft"
-commit = "f6545d49f6099d4ea69a7ee9a892debf400c9828"
+commit = "da8e26cb95cd5bad51703ac42d7a141cd83ba237"
 package = "gridcraft"
 exe = "gridcraft.exe"
 build_sha_env = "GRIDCRAFT_BUILD_SHA"
