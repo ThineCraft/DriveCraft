@@ -244,6 +244,14 @@ drivecraft sync NAME --dry-run</code></pre>
         <li><strong>If the pipe cannot be made</strong> (another program has its name), DriveCraft writes the reason to its log, keeps trying, and GridCraft cannot join live editing meanwhile.</li>
         <li><strong>Command line.</strong> <code>drivecraft sync</code> does not know which files the desktop app is holding. Run it only when GridCraft is not editing a file live.</li>
       </ul>
+      <h3 id="live-limits">Known limits of live editing on the desktop</h3>
+      <ul class="banded">
+        <li>The Windows system proxy and PAC scripts are not used.</li>
+        <li>A ShareCraft served under a path prefix is not live.</li>
+        <li>Unsaved edits that the live room has not yet confirmed are not kept if GridCraft crashes.</li>
+        <li>Opening a live file again through Explorer's <strong>Open with</strong> opens a separate copy, whose saves are kept aside.</li>
+        <li>The browser editor (ShareCraft's <code>editors.toml</code>) and the desktop bundle (<code>apps.toml</code>) must always pin the same GridCraft commit.</li>
+      </ul>
       <h3>What has been tried</h3>
       <p>On 17 December 2026 the command line was tried against a real local ShareCraft server with an ordinary ShareCraft library, from two DriveCraft copies.</p>
       <ul class="banded">

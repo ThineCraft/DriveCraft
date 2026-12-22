@@ -105,6 +105,9 @@ pub fn key_remove_timeout() -> Duration {
     Duration::from_millis(crate::home::env_ms("DRIVECRAFT_KEY_REMOVE_TIMEOUT_MS", 5_000, 100, 30_000))
 }
 
+/// The longest a request for a room pass takes before the server counts as unreachable.
+const ROOM_PASS_WAIT: Duration = Duration::from_secs(8);
+
 fn client(server: &url::Url) -> reqwest::Client {
     crate::net::client_builder_for(server)
         .connect_timeout(Duration::from_secs(30))
@@ -439,13 +442,16 @@ impl ShareCraftRemote {
     /// A pass for desktop GridCraft to join the live room of one file.
     pub async fn room_pass(&self, library: &str, item: &str) -> RemoteResult<RoomPass> {
         let url = self.lib_url(library, &["items", item, "room-pass"]);
-        let resp = self
-            .send_raw(false, |c| c.post(url.clone()).timeout(Duration::from_secs(10)))
+        let send = self.send_raw(false, |c| c.post(url.clone()).timeout(ROOM_PASS_WAIT));
+        // GridCraft gives up on the whole answer after ten seconds, so retries and the
+        // server's pacing must fit too.
+        let resp = tokio::time::timeout(ROOM_PASS_WAIT, send)
             .await
-            .map_err(|f| match f.error {
-                // No answer at all: the server was not reached.
-                RemoteError::Other(why) if f.status == 0 => RemoteError::Offline(why),
-                e => e,
+            .map_err(|_| RemoteError::Offline("the server did not answer in time".into()))?
+            .map_err(|f| match f.status {
+                // Not reached, failing (also a proxy's 52x) or busy: all pass.
+                0 | 429 | 500.. => RemoteError::Offline(f.error.to_string()),
+                _ => f.error,
             })?;
         // The reason an answer cannot be read is not repeated: it could quote the pass.
         resp.json::<RoomPass>().await.map_err(|_| RemoteError::Other("the server's room pass could not be read".into()))

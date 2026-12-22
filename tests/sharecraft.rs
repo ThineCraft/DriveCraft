@@ -1185,3 +1185,31 @@ async fn room_pass_returns_pass_from_server() {
     fake.fault("room-pass", 0, 1, 409, json!({"error": "not_live"}));
     assert!(matches!(remote(&fake).room_pass(LIBRARY, "x").await, Err(RemoteError::NotLive)));
 }
+
+#[tokio::test]
+async fn room_pass_server_errors_are_offline() {
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    for status in [500, 502, 503, 524, 429] {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("POST")).respond_with(ResponseTemplate::new(status)).mount(&server).await;
+        let mut r = ShareCraftRemote::new(url::Url::parse(&server.uri()).unwrap(), "scd_key".into());
+        r.max_attempts = 2;
+        let got = r.room_pass("lib-1", "item-1").await;
+        assert!(matches!(got, Err(RemoteError::Offline(_))), "{status}: {got:?}");
+    }
+}
+
+/// Desktop GridCraft waits ten seconds for DriveCraft's answer and ends its session without one.
+#[tokio::test]
+async fn room_pass_from_a_silent_server_is_offline_before_gridcraft_gives_up() {
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    let slow = ResponseTemplate::new(429).insert_header("retry-after", "30");
+    Mock::given(wiremock::matchers::method("POST")).respond_with(slow).mount(&server).await;
+    let mut r = ShareCraftRemote::new(url::Url::parse(&server.uri()).unwrap(), "scd_key".into());
+    r.max_attempts = 2;
+    let started = std::time::Instant::now();
+    let got = r.room_pass("lib-1", "item-1").await;
+    assert!(matches!(got, Err(RemoteError::Offline(_))), "{got:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "answered after {:?}", started.elapsed());
+}
