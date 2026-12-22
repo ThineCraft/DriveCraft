@@ -1102,6 +1102,42 @@ async fn released_hold_downloads_before_any_upload() {
 }
 
 #[tokio::test]
+async fn release_with_auto_sync_off_uploads_nothing_else() {
+    let fake = FakeShareCraft::start().await;
+    let item = fake.put("a.txt", b"server v1");
+    fake.put("b.txt", b"bravo");
+    fake.put("d.txt", b"delta");
+    let rig = Rig::sharecraft(&fake);
+    rig.run().await.unwrap();
+    let conn_id = rig.cat.connection("lib").unwrap().unwrap().id;
+    let holds = Holds::default();
+    drop(holds.hold(conn_id, &item));
+    fake.put("a.txt", b"room v2");
+    fake.hide_from_feed("a.txt");
+    fake.put("z.txt", b"new in the library");
+    rig.write("a.txt", "local change");
+    rig.write("b.txt", "bravo changed here");
+    rig.write("c.txt", "new here");
+    std::fs::remove_file(rig.path("d.txt")).unwrap();
+
+    let conn = rig.cat.connection("lib").unwrap().unwrap();
+    let opts = Options { refresh_only: true, ..Options::default() };
+    let r = Engine::new(&rig.cat, &rig.remote, conn, opts).with_holds(holds.clone()).run().await.unwrap();
+    assert_eq!((r.uploaded, r.deleted_remote, r.remote_folders_created, r.failed), (0, 0, 0, 0), "{:?}", r.warnings);
+    assert_eq!(fake.upload_starts().len(), 0);
+    assert_eq!(fake.read("b.txt").unwrap(), b"bravo");
+    assert!(fake.exists("d.txt") && !fake.exists("c.txt"));
+    assert!(!rig.path("z.txt").exists() && !rig.path("d.txt").exists(), "nothing but the released file is touched");
+    assert_eq!(versions(&fake, &rig), ("room v2".into(), Some("room v2".into()), Some("local change".into())));
+    assert!(rig.cat.refresh_due(conn_id).unwrap().is_empty());
+
+    // The next ordinary run sends what was waiting.
+    run_held(&rig, &holds).await;
+    assert_eq!(fake.read("b.txt").unwrap(), b"bravo changed here");
+    assert_eq!(rig.read("z.txt").as_deref(), Some("new in the library"));
+}
+
+#[tokio::test]
 async fn refresh_that_fails_keeps_the_file_back_and_survives_a_restart() {
     let fake = FakeShareCraft::start().await;
     let item = fake.put("a.txt", b"server v1");
@@ -1143,7 +1179,7 @@ async fn room_pass_returns_pass_from_server() {
     assert_eq!(p.room_url, "wss://s/ws/docs/d");
     assert_eq!(p.base_url, "https://s/api/docs/d/live-base");
     assert_eq!(p.checkpoint_url, "https://s/api/docs/d/live-checkpoint");
-    assert_eq!(p.expires_at, "2026-12-21T12:05:00Z");
+    assert_eq!(p.expires_at.as_deref(), Some("2026-12-21T12:05:00Z"));
 
     let fake = FakeShareCraft::start().await;
     fake.fault("room-pass", 0, 1, 409, json!({"error": "not_live"}));

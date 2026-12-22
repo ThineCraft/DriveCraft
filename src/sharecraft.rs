@@ -49,7 +49,8 @@ pub struct RoomPass {
     pub room_url: String,
     pub base_url: String,
     pub checkpoint_url: String,
-    pub expires_at: String,
+    #[serde(default)]
+    pub expires_at: Option<String>,
     pub can_edit: bool,
 }
 

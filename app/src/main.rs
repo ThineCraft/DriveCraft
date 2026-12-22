@@ -30,6 +30,8 @@ struct Shared {
     gate: tokio::sync::Mutex<()>,
     /// The files desktop GridCraft is editing live, which synchronization leaves alone.
     holds: drivecraft::pipe::Holds,
+    /// Why desktop GridCraft cannot reach DriveCraft at the moment, when it cannot.
+    live_editing_unavailable: std::sync::Mutex<Option<String>>,
     running: std::sync::Mutex<Option<String>>,
     auto_sync: AtomicBool,
     /// When each connection last finished a run. A run's own writes to the folder
@@ -139,6 +141,8 @@ struct StateView {
     is_windows: bool,
     long_paths: Option<bool>,
     auto_sync: bool,
+    /// Why the live editing channel to desktop GridCraft is unavailable, if it is.
+    live_editing_unavailable: Option<String>,
     /// Whether DriveCraft starts when the user signs in to the computer.
     autostart: bool,
     /// The connection DriveCraft is sending through, and the ones it could use.
@@ -994,6 +998,7 @@ async fn get_state(app: AppHandle) -> Result<StateView, String> {
     let shared = app.state::<Shared>();
     let running = shared.running.lock().unwrap().clone();
     let auto_sync = shared.auto_sync.load(Ordering::Relaxed);
+    let live_editing_unavailable = shared.live_editing_unavailable.lock().unwrap().clone();
     let autostart = {
         use tauri_plugin_autostart::ManagerExt;
         app.autolaunch().is_enabled().unwrap_or(false)
@@ -1034,6 +1039,7 @@ async fn get_state(app: AppHandle) -> Result<StateView, String> {
             is_windows: cfg!(windows),
             long_paths: sysinfo::windows_long_paths_enabled(),
             auto_sync,
+            live_editing_unavailable,
             autostart,
             link: drivecraft::net::active_link(),
             links: drivecraft::net::links(),
@@ -1525,6 +1531,7 @@ async fn run_sync(app: AppHandle, name: String, opts: Options) -> Finished {
     let _ = app.emit("sync-started", name.clone());
 
     let dry_run = opts.dry_run;
+    let refresh_only = opts.refresh_only;
     let holds = shared.holds.clone();
     let (emitter, conn_name) = (app.clone(), name.clone());
     let outcome = local(move || async move {
@@ -1641,7 +1648,7 @@ async fn run_sync(app: AppHandle, name: String, opts: Options) -> Finished {
         for line in &details {
             log.line(line);
         }
-        if !dry_run {
+        if !dry_run && !refresh_only {
             // Opened files nobody has touched for 30 days are tidied away, under the lock held here.
             match drivecraft::opener::tidy(&home, drivecraft::problems::unix_now()) {
                 Ok((gone, warnings)) => {
@@ -1710,13 +1717,22 @@ async fn sync(app: AppHandle, name: String, dry_run: bool, confirm_deletes: bool
     Ok(run_sync(app, name, opts).await)
 }
 
-/// Hands desktop GridCraft its room passes. When it lets a file go, the connection is
-/// synchronized at once, which fetches the file as the room saved it.
+/// Hands desktop GridCraft its room passes. When it lets a file go, the file is fetched as
+/// the room saved it at once: with "keep in sync" on, as part of a synchronization of its
+/// connection; with it off, on its own, so that nothing else is sent.
 #[cfg(windows)]
 fn serve_pipe(app: AppHandle) {
-    let (Ok(home), Ok(user)) = (Home::locate(), std::env::var("USERNAME")) else { return };
+    let home = match Home::locate() {
+        Ok(home) => home,
+        Err(e) => return pipe_unavailable(&app, Some(format!("DriveCraft's data folder could not be found ({e:#})"))),
+    };
+    let user = match std::env::var("USERNAME") {
+        Ok(user) => user,
+        Err(e) => return pipe_unavailable(&app, Some(format!("the Windows user name could not be read ({e})"))),
+    };
     let holds = app.state::<Shared>().holds.clone();
     tauri::async_runtime::spawn(async move {
+        let told = app.clone();
         let released = move |ids: Vec<i64>| {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -1727,18 +1743,32 @@ fn serve_pipe(app: AppHandle) {
                 .await
                 .unwrap_or_default();
                 for name in names {
-                    let opts = Options { seed_dir: Home::locate().ok().map(|h| h.work_dir()), ..Default::default() };
+                    let opts = Options {
+                        seed_dir: Home::locate().ok().map(|h| h.work_dir()),
+                        refresh_only: !app.state::<Shared>().auto_sync.load(Ordering::Relaxed),
+                        ..Default::default()
+                    };
                     run_sync(app.clone(), name, opts).await;
                 }
             });
         };
+        let state = move |e: Option<&std::io::Error>| pipe_unavailable(&told, e.map(|e| format!("the local pipe could not be made ({e})")));
         let name = drivecraft::pipe::pipe_name(&user);
-        if let Err(e) = pipe_server::serve(name, Arc::new(home), holds, released).await {
-            open_log(&format!("desktop GridCraft cannot reach DriveCraft: the local pipe could not be made ({e})"));
-        }
+        pipe_server::serve(name, Arc::new(home), holds, Default::default(), released, state).await;
     });
 }
 
+/// Keeps and logs whether desktop GridCraft can reach DriveCraft.
+#[cfg(windows)]
+fn pipe_unavailable(app: &AppHandle, why: Option<String>) {
+    let line = match &why {
+        Some(why) => format!("the live editing channel is unavailable: {why}"),
+        None => "the live editing channel is available again".to_string(),
+    };
+    eprintln!("{line}");
+    open_log(&line);
+    *app.state::<Shared>().live_editing_unavailable.lock().unwrap() = why;
+}
 /// ShareCraft is asked at most once a minute by anything that runs on its own (D263).
 const SHARECRAFT_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -2077,6 +2107,7 @@ fn main() {
             auto_sync: AtomicBool::new(load_auto_sync()),
             finished: Default::default(),
             holds: Default::default(),
+            live_editing_unavailable: Default::default(),
             links: Default::default(),
             sync_link: Default::default(),
             details_for: Default::default(),

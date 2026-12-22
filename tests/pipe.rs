@@ -165,6 +165,28 @@ async fn pass_is_handed_over_and_the_file_held_until_the_last_connection_closes(
 }
 
 #[tokio::test]
+async fn pass_that_cannot_be_recorded_is_refused_and_nothing_stays_held() {
+    let fake = FakeShareCraft::start().await;
+    let pc = pc(&fake).await;
+    answer_with_pass(&fake);
+    let db = rusqlite::Connection::open(pc.home.dir.join("catalog.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER no_room BEFORE INSERT ON refresh_due BEGIN SELECT RAISE(FAIL, 'disk full'); END").unwrap();
+    let holds = Holds::default();
+    let mut s = Session::new(holds.clone());
+    let a = ask(&mut s, &pc.home, &pc.address).await;
+    assert_eq!(a["error"]["reason"], "other", "{a}");
+    assert!(!a.to_string().contains(PASS), "{a}");
+    assert!(!holds.is_held(pc.conn_id, &pc.item), "no pass, so nothing is held");
+    assert!(s.close().is_empty());
+    // Nothing is owed a refresh either: a change made here is sent as usual.
+    let cat = pc.home.catalog().unwrap();
+    let file = cat.connection("lib").unwrap().unwrap().local_path.join("a.xlsx");
+    std::fs::write(&file, b"changed here, longer than before").unwrap();
+    run(&fake, &cat, Some(&holds)).await;
+    assert_eq!(fake.read("a.xlsx").unwrap(), b"changed here, longer than before");
+}
+
+#[tokio::test]
 async fn not_live_from_server_is_passed_on() {
     let fake = FakeShareCraft::start().await;
     let pc = pc(&fake).await;
@@ -314,6 +336,78 @@ mod windows_pipe {
         }
     }
 
+    /// The current token's user, asked of Windows itself rather than of the code under test.
+    fn my_sid() -> String {
+        let out = std::process::Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.trim().rsplit(',').next().unwrap().trim_matches('"').to_string()
+    }
+
+    /// How Windows writes back an access list with one entry, everything for `sid`.
+    fn only_entry_for(sid: &str) -> String {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::Security::Authorization::*;
+        use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+        use windows::core::{HSTRING, PWSTR};
+        let sddl = HSTRING::from(format!("D:P(A;;FA;;;{sid})"));
+        // SAFETY: the text ends in a zero; the descriptor and string are freed below.
+        unsafe {
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(&sddl, SDDL_REVISION_1, &mut sd, None).unwrap();
+            let mut text = PWSTR::null();
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &mut text, None).unwrap();
+            let out = text.to_string().unwrap();
+            LocalFree(Some(HLOCAL(text.0.cast())));
+            LocalFree(Some(HLOCAL(sd.0)));
+            out
+        }
+    }
+
+    /// The next change of the pipe's state: true when it became available.
+    async fn next(states: &mut tokio::sync::mpsc::UnboundedReceiver<bool>) -> bool {
+        tokio::time::timeout(std::time::Duration::from_secs(10), states.recv()).await.expect("a change of state").unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_name_that_is_taken_is_tried_again_until_it_is_free() {
+        use std::time::Duration;
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let dir = tempfile::tempdir().unwrap();
+        let name = pipe::pipe_name(&format!("test-retry-{}", std::process::id()));
+        let other = ServerOptions::new().first_pipe_instance(true).create(&name).unwrap();
+        let (tx, mut states) = tokio::sync::mpsc::unbounded_channel();
+        let home = Arc::new(Home { dir: dir.path().to_path_buf() });
+        let retry = pipe_server::Retry { first: Duration::from_millis(20), max: Duration::from_millis(80) };
+        let server = tokio::spawn(pipe_server::serve(name.clone(), home, Holds::default(), retry, |_| {}, move |e| {
+            let _ = tx.send(e.is_none());
+        }));
+        assert!(!next(&mut states).await, "said once that it is unavailable");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(states.try_recv().is_err(), "and not again while nothing changes");
+        drop(other);
+        assert!(next(&mut states).await, "available once the name is free");
+        let mut client = BufReader::new(ClientOptions::new().open(&name).unwrap());
+        client.write_all(b"{}\n").await.unwrap();
+        let mut reply = String::new();
+        client.read_line(&mut reply).await.unwrap();
+        assert!(reply.contains("\"other\""), "{reply}");
+        server.abort();
+    }
+
+    #[test]
+    fn the_wait_between_tries_doubles_from_5_to_30_seconds() {
+        let retry = pipe_server::Retry::default();
+        let mut wait = retry.first;
+        let waits: Vec<u64> = std::iter::from_fn(|| {
+            let now = wait;
+            wait = retry.after(wait);
+            Some(now.as_secs())
+        })
+        .take(5)
+        .collect();
+        assert_eq!(waits, [5, 10, 20, 30, 30]);
+    }
+
     #[tokio::test]
     async fn the_pipe_lets_only_the_current_user_in() {
         let fake = FakeShareCraft::start().await;
@@ -324,7 +418,8 @@ mod windows_pipe {
         let released = Arc::new(tokio::sync::Notify::new());
         let done = released.clone();
         let home = Arc::new(Home { dir: pc.home.dir.clone() });
-        let server = tokio::spawn(pipe_server::serve(name.clone(), home, holds.clone(), move |_| done.notify_one()));
+        let retry = pipe_server::Retry::default();
+        let server = tokio::spawn(pipe_server::serve(name.clone(), home, holds.clone(), retry, move |_| done.notify_one(), |_| {}));
         let client = loop {
             match ClientOptions::new().open(&name) {
                 Ok(c) => break c,
@@ -333,7 +428,7 @@ mod windows_pipe {
         };
         let dacl = dacl_of(client.as_raw_handle());
         assert_eq!(dacl.matches('(').count(), 1, "one entry only: {dacl}");
-        assert!(dacl.starts_with("D:P(A;;") && dacl.contains("S-1-"), "{dacl}");
+        assert_eq!(dacl, only_entry_for(&my_sid()), "the one entry is the current user's");
         for everyone in [";;;WD)", ";;;AU)", ";;;BU)", ";;;AN)", "S-1-1-0"] {
             assert!(!dacl.contains(everyone), "{dacl}");
         }
@@ -354,9 +449,6 @@ mod windows_pipe {
         other.read_line(&mut reply).await.unwrap();
         assert!(reply.contains("\"other\""), "{reply}");
 
-        // A second DriveCraft cannot take the same name.
-        let home = Arc::new(Home { dir: pc.home.dir.clone() });
-        assert!(pipe_server::serve(name.clone(), home, holds.clone(), |_| {}).await.is_err());
 
         drop(client);
         tokio::time::timeout(std::time::Duration::from_secs(10), released.notified()).await.expect("released");

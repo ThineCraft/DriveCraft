@@ -48,6 +48,15 @@ pub struct Holds(Arc<Mutex<State>>);
 pub struct HoldGuard {
     holds: Holds,
     key: Key,
+    /// The file is to be fetched again once nothing holds it.
+    owes: bool,
+}
+
+impl HoldGuard {
+    /// Lets go of a hold that nothing was done under: no fetch is owed for it.
+    fn cancel(mut self) {
+        self.owes = false;
+    }
 }
 
 impl Drop for HoldGuard {
@@ -57,9 +66,11 @@ impl Drop for HoldGuard {
             *n -= 1;
             if *n == 0 {
                 s.held.remove(&self.key);
-                s.releases += 1;
-                let release = s.releases;
-                s.due.insert(self.key.clone(), release);
+                if self.owes {
+                    s.releases += 1;
+                    let release = s.releases;
+                    s.due.insert(self.key.clone(), release);
+                }
             }
         }
     }
@@ -73,7 +84,7 @@ impl Holds {
     pub fn hold(&self, conn_id: i64, item_id: &str) -> HoldGuard {
         let key = (conn_id, item_id.to_string());
         *self.state().held.entry(key.clone()).or_insert(0) += 1;
-        HoldGuard { holds: self.clone(), key }
+        HoldGuard { holds: self.clone(), key, owes: true }
     }
 
     pub fn is_held(&self, conn_id: i64, item_id: &str) -> bool {
@@ -233,20 +244,29 @@ impl Session {
                 return refuse(reason, e);
             }
         };
+        let mut taken = Vec::new();
         for id in &keeping {
-            let holds = &self.holds;
-            self.guards.entry((*id, item.clone())).or_insert_with(|| holds.hold(*id, &item));
+            let key = (*id, item.clone());
+            if !self.guards.contains_key(&key) {
+                self.guards.insert(key.clone(), self.holds.hold(*id, &item));
+                taken.push(key);
+            }
         }
         // Recorded on disk too, so the file is fetched again even if DriveCraft stops first.
         // Held before that, so that a run under way does not take it as already released.
         let recorded = home.catalog().and_then(|cat| keeping.iter().try_for_each(|id| cat.mark_refresh_due(*id, &item)));
         match recorded {
             Ok(()) => Answer::Ok(pass),
-            Err(e) => refuse(Reason::Other, format!("{e:#}")),
+            Err(e) => {
+                // No pass goes out, so what this request took is let go.
+                for guard in taken.iter().filter_map(|key| self.guards.remove(key)) {
+                    guard.cancel();
+                }
+                refuse(Reason::Other, format!("{e:#}"))
+            }
         }
     }
 }
-
 /// Answers one client until it goes away, holding what it was given a pass for. Returns
 /// the connections that then have something to fetch again.
 pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, home: &Home, holds: Holds) -> Vec<i64> {

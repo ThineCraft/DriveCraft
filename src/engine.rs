@@ -36,6 +36,9 @@ pub struct Options {
     /// Where to unpack a seed. When set, a connection that has never been scanned
     /// looks for a seed in the library before doing a full scan.
     pub seed_dir: Option<PathBuf>,
+    /// Only fetch again what was edited live and has been closed: nothing else is
+    /// compared, brought down or sent.
+    pub refresh_only: bool,
 }
 
 impl Default for Options {
@@ -47,6 +50,7 @@ impl Default for Options {
             concurrency: 4,
             ingest_update: false,
             seed_dir: None,
+            refresh_only: false,
         }
     }
 }
@@ -536,6 +540,8 @@ impl<'a, R: Remote> Engine<'a, R> {
             let now = problems::unix_now();
             // Keeping the list of problems must never be what stops a run.
             let kept = match &outcome {
+                // A refresh looked at a few files only, so it cannot say what else is over.
+                Ok(()) if self.opts.refresh_only => self.cat.add_problems(&self.conn, &self.report.problems, now),
                 Ok(()) => self.cat.record_run(&self.conn, &self.report.problems, now),
                 Err(e) => self.cat.record_stopped(self.id(), &format!("{e:#}"), now),
             };
@@ -576,6 +582,10 @@ impl<'a, R: Remote> Engine<'a, R> {
                     }
                 }
             }
+        }
+
+        if self.opts.refresh_only {
+            return self.refresh_released().await;
         }
 
         let started = std::time::Instant::now();
@@ -1027,6 +1037,29 @@ impl<'a, R: Remote> Engine<'a, R> {
     }
 
     // ---- files edited live ----------------------------------------------------
+
+    /// A run for the released files alone, for when nothing else is to be synchronized.
+    async fn refresh_released(&mut self) -> Result<()> {
+        if self.conn.mode == Mode::Ingest {
+            return Ok(());
+        }
+        let released = self.fetch_released().await?;
+        let mut downloads = Vec::new();
+        for r in &released {
+            let id = &r.item.id;
+            if r.item.deleted || r.item.unavailable.is_some() || self.is_held(id) || self.cat.local_get(self.id(), id)?.is_none() {
+                continue;
+            }
+            // The same as an ordinary run does for a changed file, moves included.
+            if let Some(path) = self.cat.remote_path(self.id(), &r.item)?
+                && let Err(e) = self.apply_file(&path, &r.item, &mut downloads)
+            {
+                self.fail_at(&path, format!("{e:#}"));
+            }
+        }
+        self.run_downloads(downloads).await?;
+        self.finish_refresh(released).await
+    }
 
     /// Ask the server, file by file, about what was edited live and has since been closed:
     /// the change list may not mention it yet. What it says is recorded as the feed would,

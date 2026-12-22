@@ -215,6 +215,20 @@ impl Catalog {
         self.prune_problems(conn)
     }
 
+    /// Records what a run that looked at only part of the library found; everything
+    /// recorded before stays.
+    pub fn add_problems(&self, conn: &Connection, found: &[Problem], now: i64) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        {
+            let mut upsert = tx.prepare(UPSERT)?;
+            for p in found {
+                upsert.execute(params![conn.id, p.kind.as_str(), p.path, p.message, p.watch, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// A run stopped before it finished. What it would have found is unknown, so
     /// everything recorded before stays.
     pub fn record_stopped(&self, conn_id: i64, why: &str, now: i64) -> Result<()> {

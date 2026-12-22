@@ -7,6 +7,7 @@ use drivecraft::home::Home;
 use drivecraft::pipe::{self, Holds};
 use std::ffi::c_void;
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
@@ -80,29 +81,86 @@ impl OnlyMe {
     }
 }
 
+/// How long to wait between tries at making the pipe: `first`, doubling up to `max`.
+#[derive(Clone, Copy)]
+pub struct Retry {
+    pub first: Duration,
+    pub max: Duration,
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Self { first: Duration::from_secs(5), max: Duration::from_secs(30) }
+    }
+}
+
+impl Retry {
+    /// The wait that follows one of `wait`.
+    pub fn after(&self, wait: Duration) -> Duration {
+        (wait * 2).min(self.max)
+    }
+}
+
+/// Counts a client for as long as its task lives.
+struct Connected(Arc<AtomicUsize>);
+
+impl Drop for Connected {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Serves the pipe, one task for each client. `released` is told which connections have
-/// files to fetch again after a client has gone. Returns only if the name cannot be taken,
-/// for instance because another program already has it.
-pub async fn serve(name: String, home: Arc<Home>, holds: Holds, released: impl Fn(Vec<i64>) + Send + Sync + 'static) -> io::Result<()> {
-    let security = OnlyMe::new().map_err(io::Error::other)?;
+/// files to fetch again after a client has gone. While the pipe cannot be made (another
+/// program has the name, say) it is tried again for ever; `state` is told the reason
+/// when that starts, and `None` when the pipe is there again.
+pub async fn serve(
+    name: String,
+    home: Arc<Home>,
+    holds: Holds,
+    retry: Retry,
+    released: impl Fn(Vec<i64>) + Send + Sync + 'static,
+    state: impl Fn(Option<&io::Error>),
+) {
     let released = Arc::new(released);
-    let mut server = security.create(&name, true)?;
+    let clients = Arc::new(AtomicUsize::new(0));
+    let mut security = None;
+    let mut down = false;
+    let mut wait = retry.first;
     loop {
-        let connected = server.connect().await;
-        // The next instance is made before this one is handed on, so the name never lapses.
-        let next = loop {
-            match security.create(&name, false) {
-                Ok(next) => break next,
-                Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+        // The first instance claims the name. While clients are connected it is ours
+        // already, and a further instance is made beside theirs.
+        let made = match &security {
+            Some(s) => OnlyMe::create(s, &name, clients.load(Ordering::SeqCst) == 0),
+            None => OnlyMe::new().map_err(io::Error::other).and_then(|s| security.insert(s).create(&name, true)),
+        };
+        let server = match made {
+            Ok(server) => server,
+            Err(e) => {
+                if !down {
+                    down = true;
+                    state(Some(&e));
+                }
+                tokio::time::sleep(wait).await;
+                wait = retry.after(wait);
+                continue;
             }
         };
-        let client = std::mem::replace(&mut server, next);
-        if connected.is_err() {
+        if down {
+            down = false;
+            state(None);
+        }
+        wait = retry.first;
+        if server.connect().await.is_err() {
             continue;
         }
+        // The client is served at once, whether or not the next instance can be made.
+        clients.fetch_add(1, Ordering::SeqCst);
+        let connected = Connected(clients.clone());
         let (home, holds, released) = (home.clone(), holds.clone(), released.clone());
         tokio::spawn(async move {
-            let ids = pipe::serve(client, &home, holds).await;
+            let ids = pipe::serve(server, &home, holds).await;
+            drop(connected);
             if !ids.is_empty() {
                 released(ids);
             }
