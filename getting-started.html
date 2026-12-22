@@ -233,6 +233,17 @@ drivecraft sync NAME --dry-run</code></pre>
         <li>A library that disappears from ShareCraft keeps its local files.</li>
         <li>The server is checked once a minute.</li>
       </ul>
+      <h3 id="live-gridcraft">Editing live in desktop GridCraft</h3>
+      <p>A spreadsheet opened from ShareCraft with <strong>Open in desktop</strong> can be edited in desktop GridCraft at the same time as other people edit it in the browser. DriveCraft's part is built. It needs a ShareCraft server with live editing switched on and a desktop GridCraft that can join a live room (ThineCraft desktop 0.3.0, not released yet), and it has not been tried by hand.</p>
+      <ul class="banded">
+        <li><strong>Launch.</strong> DriveCraft starts GridCraft with the file's ShareCraft address as well as the local file: <code>gridcraft.exe --sharecraft https://share.example.org/LIBRARY-ID/ITEM-ID -- C:\path\Book.xlsx</code>. The other apps get the file only.</li>
+        <li><strong>The pipe.</strong> While the desktop app is running it serves <code>\\.\pipe\io.thinecraft.drivecraft.&lt;Windows user name&gt;</code>, which only that Windows user may open, and never from another computer. GridCraft sends one line, <code>{"room_pass":{"address":"&lt;server&gt;/&lt;library&gt;/&lt;item&gt;"}}</code>, and gets one line back: <code>{"ok":{…}}</code> with a room pass, or <code>{"error":{"reason":"…","detail":"…"}}</code>, where the reason is <code>not_live</code>, <code>not_signed_in</code>, <code>unknown_file</code>, <code>offline</code> or <code>other</code>. A pass is good for one file for five minutes. GridCraft never receives the computer's device key, and the pass is not logged.</li>
+        <li><strong>Saving.</strong> While GridCraft holds a connection on which it was given a pass, the file is saved to ShareCraft by the live room, and DriveCraft neither sends nor replaces the local copy.</li>
+        <li><strong>Afterwards.</strong> When GridCraft closes the file, crashes or loses the pipe, DriveCraft fetches the file as ShareCraft has it before it sends anything of it. A local copy that was changed and differs is kept beside it. With <strong>Keep in sync</strong> off, only that file is fetched and nothing is sent.</li>
+        <li><strong>Not live.</strong> If the server answers that the file is not live, nothing is held and DriveCraft synchronizes it as usual.</li>
+        <li><strong>If the pipe cannot be made</strong> (another program has its name), DriveCraft writes the reason to its log, keeps trying, and GridCraft cannot join live editing meanwhile.</li>
+        <li><strong>Command line.</strong> <code>drivecraft sync</code> does not know which files the desktop app is holding. Run it only when GridCraft is not editing a file live.</li>
+      </ul>
       <h3>What has been tried</h3>
       <p>On 17 December 2026 the command line was tried against a real local ShareCraft server with an ordinary ShareCraft library, from two DriveCraft copies.</p>
       <ul class="banded">
