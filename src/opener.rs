@@ -8,6 +8,7 @@ use crate::catalog::{Catalog, Connection, Mode};
 use crate::engine::{Engine, Options};
 use crate::home::{self, Home, NotSignedIn};
 use crate::openlink::OpenLink;
+use crate::pipe::Holds;
 use crate::remote::{ItemKind, Remote, RemoteError, RemoteItem};
 use crate::sharecraft::ShareCraftRemote;
 use crate::site::Service;
@@ -22,6 +23,9 @@ pub struct Opened {
     pub read_only: bool,
     pub launch: Launch,
     pub conn_id: i64,
+    /// `<server>/<library>/<item>`: how desktop GridCraft names the file when it asks
+    /// DriveCraft for a room pass. It holds no secret.
+    pub address: Option<String>,
 }
 
 #[derive(Debug)]
@@ -109,8 +113,13 @@ pub fn launch_word(l: Launch) -> &'static str {
 /// The command line for a Craft app: the file always comes after `--`, so a name that starts
 /// with `-` is a file and never an option. Only SolidCraft has `--read-only` (P9); for the
 /// other apps DriveCraft already refuses their saves for a file the person may only read.
-pub fn launch_args(app: CraftApp, path: &Path, read_only: bool) -> Vec<std::ffi::OsString> {
+/// GridCraft is also told the file's ShareCraft address, so it can join its live room (D443).
+pub fn launch_args(app: CraftApp, path: &Path, read_only: bool, address: Option<&str>) -> Vec<std::ffi::OsString> {
     let mut args = Vec::new();
+    if let Some(address) = address.filter(|_| app == CraftApp::GridCraft) {
+        args.push("--sharecraft".into());
+        args.push(address.into());
+    }
     if read_only && app == CraftApp::SolidCraft {
         args.push("--read-only".into());
     }
@@ -124,7 +133,7 @@ pub fn launch(opened: &Opened) -> anyhow::Result<()> {
     match opened.launch {
         Launch::Craft(app) => {
             let exe = apptable::craft_exe(app, &install_dir()).ok_or_else(|| anyhow::anyhow!("{} is not installed", app.exe_name()))?;
-            std::process::Command::new(exe).args(launch_args(app, &opened.path, opened.read_only)).spawn()?;
+            std::process::Command::new(exe).args(launch_args(app, &opened.path, opened.read_only, opened.address.as_deref())).spawn()?;
         }
         Launch::Default => open::that(&opened.path)?,
         Launch::Reveal => reveal(&opened.path)?,
@@ -157,24 +166,24 @@ mod launch_args_tests {
     #[test]
     fn read_only_solidcraft_gets_flag_before_separator() {
         let p = Path::new("C:\\x\\Bracket.sc");
-        assert_eq!(launch_args(CraftApp::SolidCraft, p, true), os(&["--read-only", "--", "C:\\x\\Bracket.sc"]));
-        assert_eq!(launch_args(CraftApp::SolidCraft, p, false), os(&["--", "C:\\x\\Bracket.sc"]));
+        assert_eq!(launch_args(CraftApp::SolidCraft, p, true, None), os(&["--read-only", "--", "C:\\x\\Bracket.sc"]));
+        assert_eq!(launch_args(CraftApp::SolidCraft, p, false, None), os(&["--", "C:\\x\\Bracket.sc"]));
     }
 
     #[test]
     fn other_apps_never_get_read_only() {
         let p = Path::new("C:\\x\\a.xlsx");
         for app in [CraftApp::GridCraft, CraftApp::WordCraft, CraftApp::PdfCraft] {
-            assert_eq!(launch_args(app, p, false), os(&["--", "C:\\x\\a.xlsx"]));
-            assert_eq!(launch_args(app, p, true), os(&["--", "C:\\x\\a.xlsx"]));
+            assert_eq!(launch_args(app, p, false, None), os(&["--", "C:\\x\\a.xlsx"]));
+            assert_eq!(launch_args(app, p, true, None), os(&["--", "C:\\x\\a.xlsx"]));
         }
     }
 
     #[test]
     fn dash_leading_path_stays_after_separator() {
         let p = Path::new("-x.xlsx");
-        assert_eq!(launch_args(CraftApp::GridCraft, p, false), os(&["--", "-x.xlsx"]));
-        assert_eq!(launch_args(CraftApp::SolidCraft, Path::new("--read-only"), true), os(&["--read-only", "--", "--read-only"]));
+        assert_eq!(launch_args(CraftApp::GridCraft, p, false, None), os(&["--", "-x.xlsx"]));
+        assert_eq!(launch_args(CraftApp::SolidCraft, Path::new("--read-only"), true, None), os(&["--read-only", "--", "--read-only"]));
     }
 }
 
@@ -185,6 +194,11 @@ fn rel_to_path(base: &Path, rel: &str) -> PathBuf {
 /// Brings the file down and says how to open it. Nothing is sent to the server unless
 /// DriveCraft is already signed in to it.
 pub async fn open_link(home: &Home, link: &OpenLink, now: i64) -> Result<Opened, OpenError> {
+    open_link_holding(home, link, now, &Holds::default()).await
+}
+
+/// `open_link` for the desktop app, which leaves alone the files being edited live.
+pub async fn open_link_holding(home: &Home, link: &OpenLink, now: i64, holds: &Holds) -> Result<Opened, OpenError> {
     let server = link.server.as_str().trim_end_matches('/').to_string();
     let signed = home.sharecraft_signin(&server).map_err(|e| match e.downcast_ref::<NotSignedIn>() {
         Some(_) => OpenError::NotSignedIn { server: link.server.clone() },
@@ -218,7 +232,7 @@ pub async fn open_link(home: &Home, link: &OpenLink, now: i64) -> Result<Opened,
             let path = match local(&cat)? {
                 Some(p) => p,
                 None => {
-                    run_engine(&cat, &remote, conn).await?;
+                    run_engine(&cat, &remote, conn, holds).await?;
                     local(&cat)?.ok_or_else(|| OpenError::Other(anyhow::anyhow!("The file could not be brought down from ShareCraft.")))?
                 }
             };
@@ -228,7 +242,7 @@ pub async fn open_link(home: &Home, link: &OpenLink, now: i64) -> Result<Opened,
             let conn = opened_connection(home, &cat, &remote, &existing, link, &server).await?;
             let ancestors = ancestors_of(&remote, &link.library, &item).await?;
             cat.track_opened(conn.id, &item, &ancestors, now).map_err(other)?;
-            run_engine(&cat, &remote, &conn).await?;
+            run_engine(&cat, &remote, &conn, holds).await?;
             let kept = cat.opened_files(conn.id).map_err(other)?;
             let rel = kept.iter().find(|f| f.item_id == item.id).map(|f| f.rel_path.clone()).unwrap_or_default();
             let path = rel_to_path(&conn.local_path, &rel);
@@ -246,12 +260,13 @@ pub async fn open_link(home: &Home, link: &OpenLink, now: i64) -> Result<Opened,
     } else {
         Launch::Reveal
     };
-    Ok(Opened { name: item.name.clone(), path, read_only, launch, conn_id })
+    let address = Some(format!("{server}/{}/{}", link.library, item.id));
+    Ok(Opened { name: item.name.clone(), path, read_only, launch, conn_id, address })
 }
 
-async fn run_engine(cat: &Catalog, remote: &ShareCraftRemote, conn: &Connection) -> Result<(), OpenError> {
+async fn run_engine(cat: &Catalog, remote: &ShareCraftRemote, conn: &Connection, holds: &Holds) -> Result<(), OpenError> {
     let conn = cat.connection_by_id(conn.id).map_err(other)?;
-    Engine::new(cat, remote, conn, Options::default()).run().await.map_err(other)?;
+    Engine::new(cat, remote, conn, Options::default()).with_holds(holds.clone()).run().await.map_err(other)?;
     Ok(())
 }
 

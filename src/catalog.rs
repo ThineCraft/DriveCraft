@@ -211,6 +211,13 @@ CREATE TABLE IF NOT EXISTS opened_files(
   rel_path TEXT,
   PRIMARY KEY(conn_id, item_id)
 ) WITHOUT ROWID;
+-- Files that desktop GridCraft edited live: each is fetched from the server again before
+-- anything of it is sent.
+CREATE TABLE IF NOT EXISTS refresh_due(
+  conn_id INTEGER NOT NULL,
+  item_id TEXT NOT NULL,
+  PRIMARY KEY(conn_id, item_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS perm_items(
   conn_id INTEGER NOT NULL,
   item_id TEXT NOT NULL,
@@ -448,6 +455,7 @@ impl Catalog {
         tx.execute("DELETE FROM permissions WHERE conn_id = ?", [id])?;
         tx.execute("DELETE FROM perm_items WHERE conn_id = ?", [id])?;
         tx.execute("DELETE FROM opened_files WHERE conn_id = ?", [id])?;
+        tx.execute("DELETE FROM refresh_due WHERE conn_id = ?", [id])?;
         tx.execute("DELETE FROM connections WHERE id = ?", [id])?;
         tx.commit()?;
         Ok(())
@@ -926,6 +934,24 @@ impl Catalog {
         tx.commit()?;
         Ok(())
     }
+    // ---- files edited live ----------------------------------------------------
+
+    pub fn mark_refresh_due(&self, conn_id: i64, item_id: &str) -> Result<()> {
+        self.db.execute("INSERT OR IGNORE INTO refresh_due(conn_id, item_id) VALUES(?1,?2)", params![conn_id, item_id])?;
+        Ok(())
+    }
+
+    pub fn refresh_due(&self, conn_id: i64) -> Result<Vec<String>> {
+        let mut st = self.db.prepare("SELECT item_id FROM refresh_due WHERE conn_id = ?")?;
+        let rows = st.query_map([conn_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn clear_refresh_due(&self, conn_id: i64, item_id: &str) -> Result<()> {
+        self.db.execute("DELETE FROM refresh_due WHERE conn_id = ? AND item_id = ?", params![conn_id, item_id])?;
+        Ok(())
+    }
+
     // ---- what this person may not open ----------------------------------------
     /// The server refused this person an item. It is left alone, with no problem
     /// recorded, until the change feed mentions it again.

@@ -220,6 +220,12 @@ pub enum RemoteError {
     /// The item is being edited live, so the change cannot be written now.
     #[error("being edited: {0}")]
     BeingEdited(String),
+    /// The file cannot be edited live.
+    #[error("this file cannot be edited live")]
+    NotLive,
+    /// The server was not reached.
+    #[error("{0}")]
+    Offline(String),
     #[error("{0}")]
     Other(String),
 }

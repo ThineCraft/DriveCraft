@@ -41,6 +41,30 @@ pub struct LibraryInfo {
     pub files: u64,
 }
 
+/// A short-lived pass into the live room of one file (D434). The pass is a secret: never
+/// print or log it.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RoomPass {
+    pub pass: String,
+    pub room_url: String,
+    pub base_url: String,
+    pub checkpoint_url: String,
+    pub expires_at: String,
+    pub can_edit: bool,
+}
+
+impl std::fmt::Debug for RoomPass {
+    /// Never shows the pass.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoomPass")
+            .field("pass", &"<hidden>")
+            .field("room_url", &self.room_url)
+            .field("expires_at", &self.expires_at)
+            .field("can_edit", &self.can_edit)
+            .finish()
+    }
+}
+
 /// A refused or failed request, with what the server said, for the callers that act on it.
 struct Fail {
     /// 0 for a request that never got an answer.
@@ -132,6 +156,7 @@ fn error_for(status: u16, text: &str) -> RemoteError {
         (403, _) => RemoteError::Forbidden(detail),
         (404, _) => RemoteError::NotFound(detail),
         (409, "being_edited") => RemoteError::BeingEdited(detail),
+        (409, "not_live") => RemoteError::NotLive,
         (409, "source_read_only") => RemoteError::Forbidden(detail),
         (409, "name_taken" | "stale_version" | "") => RemoteError::Conflict(detail),
         (413, _) => RemoteError::Other(format!("the server refused the file as too large ({detail})")),
@@ -408,6 +433,21 @@ impl ShareCraftRemote {
             Err(e) if e.is_timeout() => anyhow::bail!("the server did not answer in time"),
             Err(e) => anyhow::bail!("the server could not be reached ({})", e.without_url()),
         }
+    }
+
+    /// A pass for desktop GridCraft to join the live room of one file.
+    pub async fn room_pass(&self, library: &str, item: &str) -> RemoteResult<RoomPass> {
+        let url = self.lib_url(library, &["items", item, "room-pass"]);
+        let resp = self
+            .send_raw(false, |c| c.post(url.clone()).timeout(Duration::from_secs(10)))
+            .await
+            .map_err(|f| match f.error {
+                // No answer at all: the server was not reached.
+                RemoteError::Other(why) if f.status == 0 => RemoteError::Offline(why),
+                e => e,
+            })?;
+        // The reason an answer cannot be read is not repeated: it could quote the pass.
+        resp.json::<RoomPass>().await.map_err(|_| RemoteError::Other("the server's room pass could not be read".into()))
     }
 
     // ---- uploads -------------------------------------------------------------

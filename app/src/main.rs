@@ -4,6 +4,9 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod pipe_server;
+
 use anyhow::{anyhow, bail};
 use drivecraft::any_remote::AnyRemote;
 use drivecraft::auth;
@@ -25,6 +28,8 @@ use tauri::{AppHandle, Emitter, Manager};
 struct Shared {
     /// One synchronization at a time.
     gate: tokio::sync::Mutex<()>,
+    /// The files desktop GridCraft is editing live, which synchronization leaves alone.
+    holds: drivecraft::pipe::Holds,
     running: std::sync::Mutex<Option<String>>,
     auto_sync: AtomicBool,
     /// When each connection last finished a run. A run's own writes to the folder
@@ -787,9 +792,10 @@ fn open_pressed(app: &AppHandle, arg: String) {
 /// the gate for a whole sync, which would keep a click waiting for minutes.
 /// The caller has marked this open as running; it is finished here.
 async fn open_run(app: AppHandle, arg: String, link: drivecraft::openlink::OpenLink, after_sign_in: bool) {
+    let holds = app.state::<Shared>().holds.clone();
     let done = local(move || async move {
         let home = Home::locate()?;
-        match drivecraft::opener::open_link(&home, &link, drivecraft::problems::unix_now()).await {
+        match drivecraft::opener::open_link_holding(&home, &link, drivecraft::problems::unix_now(), &holds).await {
             Ok(opened) => {
                 drivecraft::opener::launch(&opened)?;
                 Ok(Ok(opened))
@@ -1519,6 +1525,7 @@ async fn run_sync(app: AppHandle, name: String, opts: Options) -> Finished {
     let _ = app.emit("sync-started", name.clone());
 
     let dry_run = opts.dry_run;
+    let holds = shared.holds.clone();
     let (emitter, conn_name) = (app.clone(), name.clone());
     let outcome = local(move || async move {
         let home = Home::locate()?;
@@ -1603,6 +1610,7 @@ async fn run_sync(app: AppHandle, name: String, opts: Options) -> Finished {
         let outcome = Engine::new(cat, &remote, conn.clone(), opts)
             .with_log(show.clone())
             .with_progress(tell)
+            .with_holds(holds)
             .run()
             .await;
         if outcome.is_ok() && !dry_run {
@@ -1700,6 +1708,35 @@ async fn sync(app: AppHandle, name: String, dry_run: bool, confirm_deletes: bool
         ..Default::default()
     };
     Ok(run_sync(app, name, opts).await)
+}
+
+/// Hands desktop GridCraft its room passes. When it lets a file go, the connection is
+/// synchronized at once, which fetches the file as the room saved it.
+#[cfg(windows)]
+fn serve_pipe(app: AppHandle) {
+    let (Ok(home), Ok(user)) = (Home::locate(), std::env::var("USERNAME")) else { return };
+    let holds = app.state::<Shared>().holds.clone();
+    tauri::async_runtime::spawn(async move {
+        let released = move |ids: Vec<i64>| {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let names = local(move || async move {
+                    let cat = Home::locate()?.catalog()?;
+                    Ok(ids.iter().filter_map(|id| cat.connection_by_id(*id).ok()).map(|c| c.name).collect::<Vec<_>>())
+                })
+                .await
+                .unwrap_or_default();
+                for name in names {
+                    let opts = Options { seed_dir: Home::locate().ok().map(|h| h.work_dir()), ..Default::default() };
+                    run_sync(app.clone(), name, opts).await;
+                }
+            });
+        };
+        let name = drivecraft::pipe::pipe_name(&user);
+        if let Err(e) = pipe_server::serve(name, Arc::new(home), holds, released).await {
+            open_log(&format!("desktop GridCraft cannot reach DriveCraft: the local pipe could not be made ({e})"));
+        }
+    });
 }
 
 /// ShareCraft is asked at most once a minute by anything that runs on its own (D263).
@@ -2039,6 +2076,7 @@ fn main() {
             running: std::sync::Mutex::new(None),
             auto_sync: AtomicBool::new(load_auto_sync()),
             finished: Default::default(),
+            holds: Default::default(),
             links: Default::default(),
             sync_link: Default::default(),
             details_for: Default::default(),
@@ -2139,6 +2177,8 @@ fn main() {
                 }
             });
             watch_folders(app.handle().clone());
+            #[cfg(windows)]
+            serve_pipe(app.handle().clone());
             // Just upgraded: put back what the old version's removal took away.
             tauri::async_runtime::spawn(put_back_left_on(app.handle().clone()));
             {

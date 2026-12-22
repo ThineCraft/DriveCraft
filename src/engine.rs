@@ -13,6 +13,7 @@
 use crate::catalog::{Catalog, Connection, LocalRow, Mode};
 use crate::problems::{self, Kind, Problem};
 use crate::paths::{self, child_rel, depth, file_name_rel, join_rel, parent_rel};
+use crate::pipe::Holds;
 use crate::hashing::hash_file;
 use crate::remote::{Downloaded, ItemKind, Remote, RemoteError, RemoteItem, UploadTarget};
 use crate::site::Service;
@@ -302,6 +303,19 @@ pub struct Engine<'a, R: Remote> {
     staged: std::cell::Cell<Option<std::time::Instant>>,
     /// The seed this run started from lists who may open its restricted items.
     seed_permissions: bool,
+    /// The files desktop GridCraft is editing live.
+    holds: Holds,
+    /// Held when the run began: left alone for the whole run.
+    held: HashSet<String>,
+    /// Edited live and not yet fetched from the server again: nothing of them is sent.
+    stale: HashSet<String>,
+}
+
+/// A file that was edited live, as the server has it now.
+struct Released {
+    item: RemoteItem,
+    /// Which release in memory this fetch answers.
+    release: Option<u64>,
 }
 
 /// ShareCraft libraries are listed in full again when the last full listing is older than this.
@@ -349,6 +363,9 @@ impl<'a, R: Remote> Engine<'a, R> {
             in_explorer: crate::explorer::shown_as(&root).is_some(),
             staged: std::cell::Cell::new(None),
             seed_permissions: false,
+            holds: Holds::default(),
+            held: HashSet::new(),
+            stale: HashSet::new(),
             root,
             server_prefix_len,
         }
@@ -364,6 +381,21 @@ impl<'a, R: Remote> Engine<'a, R> {
     pub fn with_progress(mut self, on_progress: impl Fn(&Moving) + 'a) -> Self {
         self.on_progress = Box::new(on_progress);
         self
+    }
+
+    /// Leave alone the files that are being edited live.
+    pub fn with_holds(mut self, holds: Holds) -> Self {
+        self.holds = holds;
+        self
+    }
+
+    fn is_held(&self, id: &str) -> bool {
+        self.held.contains(id) || self.holds.is_held(self.id(), id)
+    }
+
+    /// Nothing about this file may be sent to the library.
+    fn not_to_send(&self, id: &str) -> bool {
+        self.is_held(id) || self.stale.contains(id) || self.holds.touched(self.id(), id)
     }
 
     fn note(&self, what: impl AsRef<str>) {
@@ -556,6 +588,7 @@ impl<'a, R: Remote> Engine<'a, R> {
         if !self.opts.dry_run {
             self.check_withheld().await?;
         }
+        let released = if self.conn.mode == Mode::Ingest { Vec::new() } else { self.fetch_released().await? };
         self.report.scan_secs = started.elapsed().as_secs_f64();
         (self.log)(&format!(
             "read {} changes from the server in {:.1}s",
@@ -565,10 +598,12 @@ impl<'a, R: Remote> Engine<'a, R> {
         match self.conn.mode {
             Mode::Archive => {
                 self.apply_remote().await?;
+                self.finish_refresh(released).await?;
                 self.report.apply_secs = started.elapsed().as_secs_f64();
             }
             Mode::Sync => {
                 self.apply_remote().await?;
+                self.finish_refresh(released).await?;
                 self.report.apply_secs = started.elapsed().as_secs_f64();
                 let started = std::time::Instant::now();
                 self.push_local().await?;
@@ -991,6 +1026,113 @@ impl<'a, R: Remote> Engine<'a, R> {
         Ok(found)
     }
 
+    // ---- files edited live ----------------------------------------------------
+
+    /// Ask the server, file by file, about what was edited live and has since been closed:
+    /// the change list may not mention it yet. What it says is recorded as the feed would,
+    /// and `finish_refresh` sees to it that the copy here is that one.
+    async fn fetch_released(&mut self) -> Result<Vec<Released>> {
+        let releases = self.holds.due(self.id());
+        let mut due: HashSet<String> = releases.keys().cloned().collect();
+        due.extend(self.cat.refresh_due(self.id())?);
+        self.held = self.holds.held(self.id());
+        self.stale = due.clone();
+        if self.opts.dry_run {
+            return Ok(Vec::new());
+        }
+        let mut released = Vec::new();
+        for id in due {
+            if self.is_held(&id) {
+                continue;
+            }
+            let release = releases.get(&id).copied();
+            match self.remote.item(&self.conn.drive_id, &id).await {
+                Ok(item) => {
+                    self.conn = self.cat.connection_by_id(self.id())?;
+                    self.cat.apply_delta_page(&self.conn, std::slice::from_ref(&item), self.conn.cursor.as_deref(), None)?;
+                    released.push(Released { item, release });
+                }
+                // Gone, or no longer open to this person: the change list deals with that.
+                Err(RemoteError::NotFound(_) | RemoteError::Forbidden(_)) => self.refresh_done(&id, release)?,
+                Err(e) => {
+                    self.stop_if_signed_out(&e)?;
+                    self.warn(format!(
+                        "a file edited live could not be fetched again ({e}); nothing of it is sent until it has been"
+                    ));
+                }
+            }
+        }
+        Ok(released)
+    }
+
+    /// After the ordinary downloads: whatever still differs from the server's copy of a
+    /// released file is replaced by it, and a change made here is kept beside it.
+    async fn finish_refresh(&mut self, released: Vec<Released>) -> Result<()> {
+        let mut downloads = Vec::new();
+        let mut waiting = Vec::new();
+        for r in released {
+            let id = r.item.id.clone();
+            let row = self.cat.local_get(self.id(), &id)?;
+            let Some(row) = row.filter(|l| l.kind == ItemKind::File && !r.item.deleted) else {
+                self.refresh_done(&id, r.release)?;
+                continue;
+            };
+            // Taken up again, not to be had now, or not brought down (the download failed,
+            // say): left as it is and asked about again in a later run.
+            if self.is_held(&id) || r.item.unavailable.is_some() || !same_content(&row, &r.item) {
+                continue;
+            }
+            let abs = self.abs(&row.rel_path);
+            match stat(&abs) {
+                None => self.queue_download(&mut downloads, &row.rel_path, &r.item),
+                Some(st) if st.size != row.size || st.mtime_ns != row.mtime_ns => {
+                    let same = match hash_file(self.conn.hash_kind, &abs) {
+                        Ok((size, h)) => r.item.hash.as_ref().map_or(size == r.item.size, |rh| *rh == h),
+                        Err(e) => {
+                            self.fail_at(&row.rel_path, e);
+                            continue;
+                        }
+                    };
+                    if same {
+                        self.adopt(&row.rel_path, &r.item, st)?;
+                    } else {
+                        if let Err(e) = self.keep_aside(&abs, &row.rel_path) {
+                            self.fail_at(&row.rel_path, format!("{e:#}"));
+                            continue;
+                        }
+                        self.queue_download(&mut downloads, &row.rel_path, &r.item);
+                    }
+                }
+                Some(_) => {}
+            }
+            waiting.push(r);
+        }
+        self.run_downloads(downloads).await?;
+        for r in waiting {
+            let id = &r.item.id;
+            let fresh = self.cat.local_get(self.id(), id)?.is_some_and(|l| {
+                stat(&self.abs(&l.rel_path)).is_some_and(|st| st.size == l.size && st.mtime_ns == l.mtime_ns)
+            });
+            if fresh {
+                self.refresh_done(id, r.release)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh_done(&mut self, id: &str, release: Option<u64>) -> Result<()> {
+        // Taken up again meanwhile: it stays to be fetched when that ends.
+        if self.holds.is_held(self.id(), id) {
+            return Ok(());
+        }
+        self.cat.clear_refresh_due(self.id(), id)?;
+        if let Some(n) = release {
+            self.holds.refreshed(self.id(), id, n);
+        }
+        self.stale.remove(id);
+        Ok(())
+    }
+
     // ---- step 2: bring the local folder in line with the server --------------
 
     async fn apply_remote(&mut self) -> Result<()> {
@@ -999,6 +1141,10 @@ impl<'a, R: Remote> Engine<'a, R> {
         let mut live: Vec<(String, RemoteItem)> = Vec::new();
         let mut dead: Vec<(Option<LocalRow>, RemoteItem)> = Vec::new();
         for it in dirty {
+            // Being edited live: it waits, still marked as changed, until that ends.
+            if self.is_held(&it.id) {
+                continue;
+            }
             if it.deleted {
                 let l = self.cat.local_get(self.id(), &it.id)?;
                 dead.push((l, it));
@@ -1694,6 +1840,14 @@ impl<'a, R: Remote> Engine<'a, R> {
             .filter(|l| !seen.contains(&l.id))
             .collect();
 
+        // What is edited live is saved by its room: nothing about it is sent from here,
+        // and neither is the removal of a folder holding it.
+        changed.retain(|(l, _)| !self.not_to_send(&l.id));
+        let live: Vec<String> = missing.iter().filter(|l| self.not_to_send(&l.id)).map(|l| l.rel_path.clone()).collect();
+        missing.retain(|l| {
+            !self.not_to_send(&l.id) && !live.iter().any(|p| p.starts_with(&format!("{}/", l.rel_path)))
+        });
+
         // Only the opened files are kept: whatever else is in the folder is never sent, and
         // nothing is deleted from the library because it is missing here.
         if self.conn.opened_only {
@@ -2023,7 +2177,11 @@ impl<'a, R: Remote> Engine<'a, R> {
             )
     }
 
-    async fn run_uploads(&mut self, uploads: Vec<Upload>) -> Result<()> {
+    async fn run_uploads(&mut self, mut uploads: Vec<Upload>) -> Result<()> {
+        uploads.retain(|u| match &u.kind {
+            UploadKind::Replace { item_id, .. } => !self.not_to_send(item_id),
+            UploadKind::New { .. } => true,
+        });
         if uploads.is_empty() {
             return Ok(());
         }
@@ -2035,7 +2193,15 @@ impl<'a, R: Remote> Engine<'a, R> {
         let mut done = 0usize;
         self.stage(format!("Uploading {}", files(total as u64)));
         let mut progress = Progress::new("uploaded", total, total_bytes);
+        let (holds, conn_id) = (self.holds.clone(), self.id());
+        let holds_ref = &holds;
         let mut stream = futures_util::stream::iter(uploads.into_iter().map(|u| async move {
+            // Taken up for live editing since the run began.
+            if let UploadKind::Replace { item_id, .. } = &u.kind
+                && holds_ref.touched(conn_id, item_id)
+            {
+                return (u, None);
+            }
             let target = match &u.kind {
                 UploadKind::New { parent_id, name } => UploadTarget::New { parent_id, name },
                 UploadKind::Replace { item_id, etag } => UploadTarget::Replace {
@@ -2044,12 +2210,13 @@ impl<'a, R: Remote> Engine<'a, R> {
                 },
             };
             let res = remote.upload(drive_ref, target, &u.abs, Some(u.st.mtime_ns)).await;
-            (u, res)
+            (u, Some(res))
         }))
         .buffer_unordered(self.opts.concurrency.max(1));
 
         while let Some((u, res)) = stream.next().await {
             done += 1;
+            let Some(res) = res else { continue };
             match res {
                 Ok(item) => {
                     self.cat.upsert_remote_clean(&self.conn, &item)?;

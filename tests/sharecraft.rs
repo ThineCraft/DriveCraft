@@ -5,6 +5,7 @@ mod common;
 use common::sharecraft_standin::{FakeShareCraft, KEY, LIBRARY};
 use drivecraft::catalog::{Catalog, Mode};
 use drivecraft::engine::{Engine, Options, Report};
+use drivecraft::pipe::Holds;
 use drivecraft::remote::*;
 use drivecraft::sharecraft::ShareCraftRemote;
 use serde_json::json;
@@ -262,6 +263,8 @@ async fn errors_map_to_remote_errors() {
             RemoteError::Conflict(_) => "Conflict",
             RemoteError::BeingEdited(_) => "BeingEdited",
             RemoteError::ResyncRequired => "ResyncRequired",
+            RemoteError::NotLive => "NotLive",
+            RemoteError::Offline(_) => "Offline",
             RemoteError::Other(_) => "Other",
         };
         assert_eq!(name, want, "{status} {body}: {got:?}");
@@ -1013,4 +1016,136 @@ async fn remove_own_key_is_one_try_and_never_shows_the_key() {
     let e = remote(&fresh).remove_own_key().await.unwrap_err();
     assert_eq!(fresh.count_requests("keys/current"), 1, "one try only");
     assert!(!format!("{e:#}").contains(KEY), "{e:#}");
+}
+
+// ------------------------------------------ files held by live desktop editing --
+
+/// The server's copy and this computer's copy of `a.txt`, and whatever was kept aside.
+fn versions(fake: &FakeShareCraft, rig: &Rig) -> (String, Option<String>, Option<String>) {
+    (String::from_utf8(fake.read("a.txt").unwrap()).unwrap(), rig.read("a.txt"), rig.read("a (local copy).txt"))
+}
+
+async fn run_held(rig: &Rig<'_>, holds: &Holds) -> Report {
+    let conn = rig.cat.connection("lib").unwrap().unwrap();
+    Engine::new(&rig.cat, &rig.remote, conn, Options::default()).with_holds(holds.clone()).run().await.unwrap()
+}
+
+#[tokio::test]
+async fn held_file_is_not_uploaded() {
+    let fake = FakeShareCraft::start().await;
+    let item = fake.put("a.txt", b"server v1");
+    for opened in [false, true] {
+        let rig = if opened { Rig::opened(&fake, "a.txt").await } else { Rig::sharecraft(&fake) };
+        rig.run().await.unwrap();
+        let conn_id = rig.cat.connection("lib").unwrap().unwrap().id;
+        let holds = Holds::default();
+        let guard = holds.hold(conn_id, &item);
+        rig.write("a.txt", "local change");
+        let r = run_held(&rig, &holds).await;
+        assert_eq!((r.uploaded, r.downloaded, r.failed), (0, 0, 0), "{:?}", r.warnings);
+        assert_eq!(fake.upload_starts().len(), 0);
+        assert_eq!(rig.read("a.txt").as_deref(), Some("local change"));
+
+        // Deleting the held file here deletes nothing in the library either.
+        std::fs::remove_file(rig.path("a.txt")).unwrap();
+        let r = run_held(&rig, &holds).await;
+        assert_eq!(r.deleted_remote, 0, "{:?}", r.warnings);
+        assert!(fake.exists("a.txt"));
+        if opened {
+            assert_eq!(rig.cat.opened_files(conn_id).unwrap().len(), 1, "and it is still kept");
+        }
+        drop(guard);
+        run_held(&rig, &holds).await;
+        assert_eq!(versions(&fake, &rig), ("server v1".into(), Some("server v1".into()), None), "brought back");
+    }
+}
+
+#[tokio::test]
+async fn released_hold_downloads_before_any_upload() {
+    // The room saved a new version, and the copy here was changed too (or not).
+    for (room_saved, changed_here) in [(true, true), (false, true), (true, false)] {
+        for opened in [false, true] {
+            let fake = FakeShareCraft::start().await;
+            let item = fake.put("a.txt", b"server v1");
+            let rig = if opened { Rig::opened(&fake, "a.txt").await } else { Rig::sharecraft(&fake) };
+            rig.run().await.unwrap();
+            let conn_id = rig.cat.connection("lib").unwrap().unwrap().id;
+            let holds = Holds::default();
+            drop(holds.hold(conn_id, &item));
+            if room_saved {
+                fake.put("a.txt", b"room v2");
+                // The change feed has not said so yet: DriveCraft asks about the file itself.
+                fake.hide_from_feed("a.txt");
+            }
+            if changed_here {
+                rig.write("a.txt", "local change");
+            }
+            let at = fake.requests().len();
+            let r = run_held(&rig, &holds).await;
+            let case = format!("room_saved={room_saved} changed_here={changed_here} opened={opened}: {:?}", r.warnings);
+            let server = if room_saved { "room v2" } else { "server v1" };
+            assert_eq!(fake.read("a.txt").unwrap(), server.as_bytes(), "{case}");
+            assert_eq!(rig.read("a.txt").as_deref(), Some(server), "{case}");
+            assert_eq!(rig.read("a (local copy).txt").as_deref(), changed_here.then_some("local change"), "{case}");
+            let sent = &fake.requests()[at..];
+            let downloaded = sent.iter().position(|l| l.contains("/content")).expect(&case);
+            if let Some(upload) = sent.iter().position(|l| l.starts_with("POST /api/uploads")) {
+                assert!(downloaded < upload, "{case}: {sent:?}");
+            }
+            assert!(fake.upload_starts().iter().all(|u| u.get("doc").is_none()), "{case}: nothing sent over the document");
+            // Refreshed once; from then on the file is synchronized as before.
+            rig.write("a.txt", "after");
+            run_held(&rig, &holds).await;
+            assert_eq!(fake.read("a.txt").unwrap(), b"after", "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn refresh_that_fails_keeps_the_file_back_and_survives_a_restart() {
+    let fake = FakeShareCraft::start().await;
+    let item = fake.put("a.txt", b"server v1");
+    let rig = Rig::sharecraft(&fake);
+    rig.run().await.unwrap();
+    let conn_id = rig.cat.connection("lib").unwrap().unwrap().id;
+    // What the pipe records; DriveCraft then stops, and nothing is held in memory.
+    rig.cat.mark_refresh_due(conn_id, &item).unwrap();
+    fake.put("a.txt", b"room v2");
+    fake.hide_from_feed("a.txt");
+    rig.write("a.txt", "local change");
+    fake.fault(&format!("/items/{item}"), 0, 1, 422, json!({"error": "invalid_request"}));
+    rig.run().await.unwrap();
+    assert_eq!(versions(&fake, &rig), ("room v2".into(), Some("local change".into()), None));
+    assert!(fake.upload_starts().is_empty(), "not sent while it cannot be refreshed");
+    rig.run().await.unwrap();
+    assert_eq!(versions(&fake, &rig), ("room v2".into(), Some("room v2".into()), Some("local change".into())));
+    assert!(rig.cat.refresh_due(conn_id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn room_pass_returns_pass_from_server() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/sync/v1/libraries/lib-1/items/item-1/room-pass"))
+        .and(header("authorization", "Bearer scd_key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "pass": "rp_abc", "room_url": "wss://s/ws/docs/d", "base_url": "https://s/api/docs/d/live-base",
+            "checkpoint_url": "https://s/api/docs/d/live-checkpoint", "expires_at": "2026-12-21T12:05:00Z", "can_edit": false
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let r = ShareCraftRemote::new(url::Url::parse(&server.uri()).unwrap(), "scd_key".into());
+    let p = r.room_pass("lib-1", "item-1").await.unwrap();
+    assert_eq!((p.pass.as_str(), p.can_edit), ("rp_abc", false));
+    assert_eq!(p.room_url, "wss://s/ws/docs/d");
+    assert_eq!(p.base_url, "https://s/api/docs/d/live-base");
+    assert_eq!(p.checkpoint_url, "https://s/api/docs/d/live-checkpoint");
+    assert_eq!(p.expires_at, "2026-12-21T12:05:00Z");
+
+    let fake = FakeShareCraft::start().await;
+    fake.fault("room-pass", 0, 1, 409, json!({"error": "not_live"}));
+    assert!(matches!(remote(&fake).room_pass(LIBRARY, "x").await, Err(RemoteError::NotLive)));
 }
